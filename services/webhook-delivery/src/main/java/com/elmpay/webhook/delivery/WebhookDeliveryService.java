@@ -612,7 +612,7 @@ public final class WebhookDeliveryService {
         if (delay.compareTo(maximumBackoff) > 0) {
             delay = maximumBackoff;
         }
-        outbox.reschedule(delivery, statusCode, errorCode, now.plus(delay));
+        outbox.reschedule(delivery, statusCode, errorCode, clock.instant().plus(delay));
         return Outcome.RETRY_SCHEDULED;
     }
 

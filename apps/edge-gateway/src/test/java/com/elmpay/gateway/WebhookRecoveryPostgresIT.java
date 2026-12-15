@@ -5,8 +5,12 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.elmpay.webhook.delivery.DataSourceWebhookOutbox;
+import com.elmpay.webhook.delivery.WebhookDeliveryService;
+import java.io.IOException;
 import java.io.PrintWriter;
 import java.lang.reflect.InvocationTargetException;
+import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -16,19 +20,27 @@ import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.InstantSource;
+import java.time.ZoneOffset;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Logger;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Real repository classes, PostgreSQL transactions and FORCE RLS; no network/provider acceptance. */
 final class WebhookRecoveryPostgresIT {
@@ -74,6 +86,44 @@ final class WebhookRecoveryPostgresIT {
         }
         System.out.println("webhook_recovery_jvm_pid=" + ProcessHandle.current().pid()
                 + " schema=" + SCHEMA + " external_calls=0 channel_acceptance=NOT_RUN");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void retryWaitStartsAfterTransportFinishes(boolean ioFailure) throws Exception {
+        Fixture fixture = fixture();
+        Instant startedAt = NOW.plusSeconds(1);
+        Instant finishedAt = startedAt.plusSeconds(8);
+        Instant retryAt = finishedAt.plusSeconds(5);
+        var time = new AtomicReference<>(startedAt);
+        InstantSource source = time::get;
+        Clock clock = source.withZone(ZoneOffset.UTC);
+        var outbox = new DataSourceWebhookOutbox(new RealDatabase(WORKER));
+        var endpoint = new WebhookDeliveryService.EndpointPolicy(Set.of("example.com"),
+                host -> new InetAddress[] {InetAddress.getByAddress(new byte[] {8, 8, 8, 8})});
+        try (var key = new WebhookDeliveryService.SigningKey("project_one", "key_one", new byte[32],
+                    startedAt.minusSeconds(60), startedAt.plusSeconds(60));
+                var ring = new WebhookDeliveryService.RotatingKeyRing(List.of(key))) {
+            var service = new WebhookDeliveryService(fixture.tenant(), outbox, request -> {
+                assertEquals(Long.toString(startedAt.getEpochSecond()),
+                        request.headers().get("X-Elmpay-Timestamp"));
+                time.set(finishedAt);
+                if (ioFailure) {
+                    throw new IOException("synthetic transport failure");
+                }
+                return new WebhookDeliveryService.HttpResult(503, Map.of());
+            }, endpoint, ring, Duration.ofSeconds(10), Duration.ofSeconds(30),
+                    Duration.ofSeconds(5), Duration.ofMinutes(1), clock);
+
+            assertEquals(WebhookDeliveryService.Outcome.RETRY_SCHEDULED, service.deliverNext());
+        }
+        assertEquals("RETRY:1:1", state(fixture));
+        assertTrue(outbox.claim(fixture.tenant(), retryAt.minusSeconds(1),
+                retryAt.plusSeconds(30)).isEmpty());
+        try (var next = outbox.claim(fixture.tenant(), retryAt, retryAt.plusSeconds(30)).orElseThrow()) {
+            assertEquals(fixture.id(), next.deliveryId());
+            assertEquals(1, next.attemptCount());
+        }
     }
 
     @Test
