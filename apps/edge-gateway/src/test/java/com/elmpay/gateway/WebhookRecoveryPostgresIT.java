@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.elmpay.webhook.delivery.DataSourceWebhookOutbox;
+import com.elmpay.webhook.delivery.WebhookDeliveryRuntime;
 import com.elmpay.webhook.delivery.WebhookDeliveryService;
 import java.io.IOException;
 import java.io.PrintWriter;
@@ -332,6 +333,71 @@ final class WebhookRecoveryPostgresIT {
         Object otherTenant = call(source, "load", "other_tenant", cutover);
         assertEquals(Set.of(), call(otherTenant, "approvedHosts"));
         assertEquals(List.of(), call(otherTenant, "keys"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"PAUSED", "REVOKED"})
+    void inactiveEndpointLeavesTheWorkerIdleWithoutLeasingItsRetainedKey(String status) throws Exception {
+        Fixture fixture = fixture();
+        try (Connection connection = tenant(fixture)) {
+            insertActiveSigningKey(connection, "project_one", "key_one");
+            connection.commit();
+        }
+        var admin = new DataSourceWebhookOutbox(new RealDatabase(ADMIN));
+        admin.setEndpointStatus(fixture.tenant(), "endpoint_one", status,
+                "actor_one", "approver_one", "fixture", "endpoint_ticket", NOW);
+
+        var database = new RealDatabase(WORKER);
+        var source = new WebhookDeliveryRuntime.JdbcConfigurationSource(database);
+        var runtime = new WebhookDeliveryRuntime(database, source,
+                (tenant, key, duration) -> {
+                    throw new AssertionError("inactive endpoint requested a signing secret");
+                }, WebhookDeliveryRuntime.Settings.productionDefaults(), Clock.fixed(NOW, ZoneOffset.UTC));
+        assertEquals(WebhookDeliveryService.Outcome.IDLE, runtime.runOnce(fixture.tenant()));
+        assertEquals("PENDING:1:0", state(fixture));
+        assertEquals("1", query(fixture, "SELECT count(*) FROM webhook_signing_key WHERE status='ACTIVE'"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aPausedProjectKeyNeverParticipatesInActiveProjectConfiguration(boolean hasMatchingKey)
+            throws Exception {
+        Fixture fixture = fixture();
+        try (Connection connection = tenant(fixture); Statement sql = connection.createStatement()) {
+            sql.execute("""
+                    INSERT INTO webhook_endpoint
+                    VALUES (current_setting('app.tenant_id'), 'project_two', 'endpoint_two',
+                            'https://paused.example.com/hook', 'paused.example.com', 'PAUSED', 2, now(), now())
+                    """);
+            insertActiveSigningKey(connection, "project_two", "key_two");
+            if (hasMatchingKey) {
+                insertActiveSigningKey(connection, "project_one", "key_one");
+            }
+            connection.commit();
+        }
+        var source = new WebhookDeliveryRuntime.JdbcConfigurationSource(new RealDatabase(WORKER));
+        if (hasMatchingKey) {
+            var configuration = source.load(fixture.tenant(), NOW);
+            assertEquals(Set.of("example.com"), configuration.approvedHosts());
+            assertEquals(List.of("key_one"), configuration.keys().stream()
+                    .map(WebhookDeliveryRuntime.KeyDescriptor::keyId).toList());
+        } else {
+            assertThrows(IllegalArgumentException.class, () -> source.load(fixture.tenant(), NOW));
+        }
+    }
+
+    private static void insertActiveSigningKey(Connection connection, String projectId, String keyId)
+            throws SQLException {
+        try (var statement = connection.prepareStatement("""
+                INSERT INTO webhook_signing_key
+                    (tenant_id, project_id, key_id, secret_ref, valid_from, valid_until, status, created_at)
+                VALUES (current_setting('app.tenant_id'), ?, ?, 'kms://fixture-key',
+                        now() - interval '1 day', now() + interval '1 day', 'ACTIVE', now())
+                """)) {
+            statement.setString(1, projectId);
+            statement.setString(2, keyId);
+            assertEquals(1, statement.executeUpdate());
+        }
     }
 
     @Test

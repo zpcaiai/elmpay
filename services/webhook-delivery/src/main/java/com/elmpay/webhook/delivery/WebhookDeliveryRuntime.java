@@ -154,10 +154,12 @@ public final class WebhookDeliveryRuntime {
             Objects.requireNonNull(now, "now");
             try (Connection connection = dataSource.getConnection()) {
                 connection.setReadOnly(true);
+                connection.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
                 connection.setAutoCommit(false);
                 setTenant(connection, tenantId);
                 Set<String> hosts = activeHosts(connection, tenantId);
-                List<KeyDescriptor> keys = activeKeys(connection, tenantId, now);
+                List<KeyDescriptor> keys = hosts.isEmpty() ? List.of()
+                        : activeKeys(connection, tenantId, now);
                 connection.commit();
                 return new Configuration(hosts, keys);
             } catch (SQLException exception) {
@@ -183,11 +185,16 @@ public final class WebhookDeliveryRuntime {
         private static List<KeyDescriptor> activeKeys(Connection connection, String tenantId,
                 Instant now) throws SQLException {
             try (PreparedStatement statement = connection.prepareStatement("""
-                    SELECT project_id, key_id, secret_ref, valid_from, valid_until
-                      FROM webhook_signing_key
-                     WHERE tenant_id=? AND status IN ('ACTIVE','OVERLAP')
-                       AND valid_from<=? AND valid_until>?
-                     ORDER BY project_id, valid_from, key_id
+                    SELECT k.project_id, k.key_id, k.secret_ref, k.valid_from, k.valid_until
+                      FROM webhook_signing_key k
+                     WHERE k.tenant_id=? AND k.status IN ('ACTIVE','OVERLAP')
+                       AND k.valid_from<=? AND k.valid_until>?
+                       AND EXISTS (
+                           SELECT 1 FROM webhook_endpoint e
+                            WHERE e.tenant_id=k.tenant_id AND e.project_id=k.project_id
+                              AND e.status='ACTIVE'
+                       )
+                     ORDER BY k.project_id, k.valid_from, k.key_id
                     """)) {
                 statement.setString(1, tenantId);
                 OffsetDateTime cutoff = now.atOffset(ZoneOffset.UTC);
