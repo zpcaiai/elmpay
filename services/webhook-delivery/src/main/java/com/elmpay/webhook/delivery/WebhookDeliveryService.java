@@ -241,11 +241,26 @@ public final class WebhookDeliveryService {
 
         private static HttpResult readResponse(InputStream input) throws IOException {
             int[] consumed = {0};
+            HttpResult response;
+            do {
+                response = readResponseHead(input, consumed);
+                if (response.statusCode() == 101) {
+                    throw new IOException("webhook HTTP protocol upgrades are not supported");
+                }
+            } while (response.statusCode() < 200);
+            return response;
+        }
+
+        private static HttpResult readResponseHead(InputStream input, int[] consumed)
+                throws IOException {
             String statusLine = readLine(input, consumed);
             if (!statusLine.matches("HTTP/1\\.[01] [0-9]{3}( .*)?")) {
                 throw new IOException("invalid webhook HTTP response status line");
             }
             int statusCode = Integer.parseInt(statusLine.substring(9, 12));
+            if (statusCode < 100 || statusCode > 599) {
+                throw new IOException("invalid webhook HTTP status code");
+            }
             Map<String, List<String>> headers = new LinkedHashMap<>();
             while (true) {
                 String line = readLine(input, consumed);
