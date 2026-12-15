@@ -12,6 +12,7 @@ import java.io.IOException;
 import java.io.PrintWriter;
 import java.lang.reflect.InvocationTargetException;
 import java.net.InetAddress;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -89,6 +90,52 @@ final class WebhookRecoveryPostgresIT {
         }
         System.out.println("webhook_recovery_jvm_pid=" + ProcessHandle.current().pid()
                 + " schema=" + SCHEMA + " external_calls=0 channel_acceptance=NOT_RUN");
+    }
+
+    @Test
+    void enqueuesOnlyForTheEndpointProjectAndKeepsDuplicatesIdempotent() throws Exception {
+        Fixture fixture = fixture();
+        var outbox = new DataSourceWebhookOutbox(new RealDatabase(ADMIN));
+        byte[] payload = "{\"event\":true}".getBytes(StandardCharsets.UTF_8);
+
+        assertFalse(outbox.enqueue(fixture.tenant(), "project_two", "endpoint_one", "event_two",
+                "payment.succeeded", payload, NOW));
+        assertEquals("1", query(fixture, "SELECT count(*) FROM webhook_delivery_outbox"));
+
+        assertTrue(outbox.enqueue(fixture.tenant(), "project_one", "endpoint_one", "event_two",
+                "payment.succeeded", payload, NOW));
+        assertFalse(outbox.enqueue(fixture.tenant(), "project_one", "endpoint_one", "event_two",
+                "payment.succeeded", payload, NOW));
+        assertEquals("2", query(fixture, "SELECT count(*) FROM webhook_delivery_outbox"));
+    }
+
+    @Test
+    void claimSkipsEventsFromThePreviousEndpointProject() throws Exception {
+        Fixture fixture = fixture();
+        try (Connection connection = tenant(fixture); Statement sql = connection.createStatement()) {
+            assertEquals(1, sql.executeUpdate("""
+                    UPDATE webhook_endpoint
+                    SET project_id='project_two', endpoint_uri='https://other.example.com/hook',
+                        approved_host='other.example.com'
+                    WHERE endpoint_id='endpoint_one'
+                    """));
+            connection.commit();
+        }
+        var publisher = new DataSourceWebhookOutbox(new RealDatabase(ADMIN));
+        Instant now = NOW.plusSeconds(1);
+        assertTrue(publisher.enqueue(fixture.tenant(), "project_two", "endpoint_one", "event_two",
+                "payment.succeeded", "{}".getBytes(StandardCharsets.UTF_8), now));
+
+        var worker = new DataSourceWebhookOutbox(new RealDatabase(WORKER));
+        try (var current = worker.claim(fixture.tenant(), now, now.plusSeconds(30)).orElseThrow()) {
+            assertEquals("event_two", current.eventId());
+            assertEquals("project_two", current.projectId());
+            assertEquals(URI.create("https://other.example.com/hook"), current.endpoint());
+        }
+        assertEquals("PENDING:0", query(fixture, """
+                SELECT state || ':' || fencing_token
+                FROM webhook_delivery_outbox WHERE event_id='event_one'
+                """));
     }
 
     @ParameterizedTest

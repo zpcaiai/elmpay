@@ -155,24 +155,29 @@ public final class DataSourceWebhookOutbox implements WebhookDeliveryService.Out
         if (payload.length == 0 || payload.length > 1_048_576) {
             throw new IllegalArgumentException("payload has an invalid size");
         }
-        String sql = "INSERT INTO webhook_delivery_outbox "
-                + "(tenant_id, project_id, endpoint_id, event_id, event_type, payload, state, "
-                + "attempt_count, next_attempt_at, created_at, updated_at) "
-                + "VALUES (?, ?, ?, ?, ?, ?, 'PENDING', 0, ?, ?, ?) "
-                + "ON CONFLICT (tenant_id, endpoint_id, event_id) DO NOTHING";
+        String sql = """
+                INSERT INTO webhook_delivery_outbox
+                    (tenant_id, project_id, endpoint_id, event_id, event_type, payload, state,
+                     attempt_count, next_attempt_at, created_at, updated_at)
+                SELECT tenant_id, project_id, endpoint_id, ?, ?, ?, 'PENDING', 0, ?, ?, ?
+                  FROM webhook_endpoint
+                 WHERE tenant_id=? AND project_id=? AND endpoint_id=?
+                ON CONFLICT (tenant_id, endpoint_id, event_id) DO NOTHING
+                """;
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             setTenant(connection, tenantId);
             try (PreparedStatement statement = connection.prepareStatement(sql)) {
-                statement.setString(1, tenantId);
-                statement.setString(2, projectId);
-                statement.setString(3, endpointId);
-                statement.setString(4, eventId);
-                statement.setString(5, eventType);
-                statement.setBytes(6, payload);
-                statement.setTimestamp(7, Timestamp.from(now));
-                statement.setTimestamp(8, Timestamp.from(now));
-                statement.setTimestamp(9, Timestamp.from(now));
+                Timestamp queuedAt = Timestamp.from(now);
+                statement.setString(1, eventId);
+                statement.setString(2, eventType);
+                statement.setBytes(3, payload);
+                statement.setTimestamp(4, queuedAt);
+                statement.setTimestamp(5, queuedAt);
+                statement.setTimestamp(6, queuedAt);
+                statement.setString(7, tenantId);
+                statement.setString(8, projectId);
+                statement.setString(9, endpointId);
                 int changed = statement.executeUpdate();
                 connection.commit();
                 return changed == 1;
@@ -197,6 +202,7 @@ public final class DataSourceWebhookOutbox implements WebhookDeliveryService.Out
                 + "o.event_id, o.event_type, o.payload, o.attempt_count, e.max_attempts "
                 + "FROM webhook_delivery_outbox o JOIN webhook_endpoint e "
                 + "ON e.tenant_id=o.tenant_id AND e.endpoint_id=o.endpoint_id "
+                + "AND e.project_id=o.project_id "
                 + "WHERE o.tenant_id=? AND e.status='ACTIVE' AND "
                 + "((o.state IN ('PENDING','RETRY') AND o.next_attempt_at<=?) "
                 + "OR (o.state='IN_FLIGHT' AND o.lease_until<=?)) "
