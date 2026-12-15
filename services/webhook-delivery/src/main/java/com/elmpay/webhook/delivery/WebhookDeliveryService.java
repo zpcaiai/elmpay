@@ -15,6 +15,9 @@ import java.security.GeneralSecurityException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -639,22 +642,51 @@ public final class WebhookDeliveryService {
                 outbox.deadLetter(delivery, response.statusCode(), "HTTP_TERMINAL", completedAt);
                 return Outcome.DEAD_LETTERED;
             }
-            return retryOrDeadLetter(delivery, response.statusCode(), "HTTP_RETRYABLE", completedAt);
+            return retryOrDeadLetter(delivery, response.statusCode(), "HTTP_RETRYABLE", completedAt,
+                    retryAfter(response, completedAt));
         } catch (SecurityException exception) {
             outbox.deadLetter(delivery, 0, "SECURITY_POLICY", clock.instant());
             return Outcome.DEAD_LETTERED;
         } catch (IOException exception) {
-            return retryOrDeadLetter(delivery, 0, "TRANSPORT_IO", clock.instant());
+            return retryOrDeadLetter(delivery, 0, "TRANSPORT_IO", clock.instant(), Duration.ZERO);
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
-            return retryOrDeadLetter(delivery, 0, "TRANSPORT_INTERRUPTED", clock.instant());
+            return retryOrDeadLetter(delivery, 0, "TRANSPORT_INTERRUPTED", clock.instant(), Duration.ZERO);
         } finally {
             delivery.close();
         }
     }
 
+    private Duration retryAfter(HttpResult response, Instant completedAt) {
+        if (response.statusCode() != 429 && response.statusCode() != 503) {
+            return Duration.ZERO;
+        }
+        List<String> values = response.headers().entrySet().stream()
+                .filter(header -> header.getKey().equalsIgnoreCase("Retry-After"))
+                .flatMap(header -> header.getValue().stream())
+                .limit(2)
+                .toList();
+        if (values.size() != 1 || values.getFirst() == null) {
+            return Duration.ZERO;
+        }
+        String value = values.getFirst().strip();
+        if (value.matches("[0-9]+")) {
+            try {
+                return Duration.ofSeconds(Long.parseLong(value));
+            } catch (NumberFormatException exception) {
+                return maximumBackoff;
+            }
+        }
+        try {
+            Instant retryAt = ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant();
+            return Duration.between(completedAt, retryAt);
+        } catch (DateTimeParseException exception) {
+            return Duration.ZERO;
+        }
+    }
+
     private Outcome retryOrDeadLetter(Delivery delivery, int statusCode, String errorCode,
-            Instant completedAt) {
+            Instant completedAt, Duration requestedDelay) {
         int attempted = delivery.attemptCount() + 1;
         if (attempted >= delivery.maxAttempts()) {
             outbox.deadLetter(delivery, statusCode, errorCode, completedAt);
@@ -666,6 +698,9 @@ public final class WebhookDeliveryService {
             delay = baseBackoff.multipliedBy(multiplier);
         } catch (ArithmeticException exception) {
             delay = maximumBackoff;
+        }
+        if (requestedDelay.compareTo(delay) > 0) {
+            delay = requestedDelay;
         }
         if (delay.compareTo(maximumBackoff) > 0) {
             delay = maximumBackoff;

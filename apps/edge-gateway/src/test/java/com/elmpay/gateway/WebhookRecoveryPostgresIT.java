@@ -29,6 +29,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.InstantSource;
 import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
 import java.util.HexFormat;
 import java.util.List;
@@ -42,11 +43,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Logger;
+import java.util.stream.Stream;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /** Real repository classes, PostgreSQL transactions and FORCE RLS; no network/provider acceptance. */
@@ -273,6 +277,48 @@ final class WebhookRecoveryPostgresIT {
             }
             assertFalse(row.next());
         }
+    }
+
+    @ParameterizedTest
+    @MethodSource("retryAfterCases")
+    void retryAfterPersistsBoundedDelayFromResponseCompletion(int status, Map<String, List<String>> headers,
+            long expectedDelaySeconds) throws Exception {
+        Fixture fixture = fixture();
+        Instant completedAt = retryAfterCompletedAt();
+        var outbox = new DataSourceWebhookOutbox(new RealDatabase(WORKER));
+        var outcome = deliverWithTimedTransport(fixture, outbox, completedAt.minusSeconds(8), completedAt,
+                request -> new WebhookDeliveryService.HttpResult(status, headers));
+
+        assertEquals(WebhookDeliveryService.Outcome.RETRY_SCHEDULED, outcome);
+        try (Connection connection = tenant(fixture); Statement sql = connection.createStatement();
+                ResultSet row = sql.executeQuery("SELECT next_attempt_at FROM webhook_delivery_outbox")) {
+            assertTrue(row.next());
+            assertEquals(completedAt.plusSeconds(expectedDelaySeconds),
+                    row.getTimestamp("next_attempt_at").toInstant());
+        }
+    }
+
+    private static Stream<Arguments> retryAfterCases() {
+        Instant completedAt = retryAfterCompletedAt();
+        return Stream.of(
+                Arguments.of(429, Map.of("Retry-After", List.of("19")), 19),
+                Arguments.of(503, Map.of("retry-after", List.of(httpDate(completedAt.plusSeconds(23)))), 23),
+                Arguments.of(429, Map.of("retry-after", List.of("120")), 60),
+                Arguments.of(503, Map.of("retry-after", List.of("999999999999999999999999999999")), 60),
+                Arguments.of(503, Map.of("retry-after", List.of("1")), 5),
+                Arguments.of(503, Map.of("retry-after", List.of(httpDate(completedAt.minusSeconds(1)))), 5),
+                Arguments.of(429, Map.of("retry-after", List.of("-20")), 5),
+                Arguments.of(429, Map.of("retry-after", List.of("25", "40")), 5),
+                Arguments.of(429, Map.of("retry-after", List.of("25"), "Retry-After", List.of("40")), 5),
+                Arguments.of(408, Map.of("retry-after", List.of("25")), 5));
+    }
+
+    private static Instant retryAfterCompletedAt() {
+        return NOW.plusSeconds(9).truncatedTo(ChronoUnit.SECONDS);
+    }
+
+    private static String httpDate(Instant time) {
+        return DateTimeFormatter.RFC_1123_DATE_TIME.format(time.atOffset(ZoneOffset.UTC));
     }
 
     private static WebhookDeliveryService.Outcome deliverWithTimedTransport(Fixture fixture,
