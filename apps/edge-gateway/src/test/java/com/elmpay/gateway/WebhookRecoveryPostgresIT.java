@@ -140,6 +140,53 @@ final class WebhookRecoveryPostgresIT {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    void loweringRetryLimitRetiresExhaustedDeliveryAndKeepsTheQueueMoving(boolean wasInFlight)
+            throws Exception {
+        Fixture fixture = fixture();
+        var worker = new DataSourceWebhookOutbox(new RealDatabase(WORKER));
+        Instant retryAt = NOW.plusSeconds(5);
+        try (var first = worker.claim(fixture.tenant(), NOW, NOW.plusSeconds(30)).orElseThrow()) {
+            worker.reschedule(first, 503, "HTTP_RETRYABLE", retryAt);
+        }
+        Instant dueAt = wasInFlight ? retryAt.plusSeconds(30) : retryAt;
+        if (wasInFlight) {
+            try (var second = worker.claim(fixture.tenant(), retryAt, dueAt).orElseThrow()) {
+                assertEquals(1, second.attemptCount());
+            }
+        }
+        try (Connection connection = tenant(fixture); Statement sql = connection.createStatement()) {
+            assertEquals(1, sql.executeUpdate("""
+                    UPDATE webhook_endpoint SET max_attempts=1 WHERE endpoint_id='endpoint_one'
+                    """));
+            connection.commit();
+        }
+
+        assertTrue(worker.claim(fixture.tenant(), dueAt.minusSeconds(1), dueAt).isEmpty());
+        assertEquals(wasInFlight ? "IN_FLIGHT:1:1" : "RETRY:1:1", state(fixture));
+        var publisher = new DataSourceWebhookOutbox(new RealDatabase(ADMIN));
+        assertTrue(publisher.enqueue(fixture.tenant(), "project_one", "endpoint_one", "event_two",
+                "payment.succeeded", "{}".getBytes(StandardCharsets.UTF_8), dueAt));
+
+        try (var next = worker.claim(fixture.tenant(), dueAt, dueAt.plusSeconds(30)).orElseThrow()) {
+            assertEquals("event_two", next.eventId());
+            assertEquals(0, next.attemptCount());
+        }
+        assertEquals("DEAD:1:ATTEMPT_LIMIT_REACHED:true", query(fixture, """
+                SELECT state || ':' || attempt_count || ':' || last_error_code || ':' ||
+                       ((lease_owner IS NULL AND lease_until IS NULL)::text)
+                FROM webhook_delivery_outbox WHERE event_id='event_one'
+                """));
+        assertTrue(worker.claim(fixture.tenant(), dueAt, dueAt.plusSeconds(1)).isEmpty());
+        assertEquals("1:503:ATTEMPT_LIMIT_REACHED:1", query(fixture, """
+                SELECT attempt_count || ':' || final_status_code || ':' || final_error_code || ':' ||
+                       recovery_round
+                FROM webhook_delivery_dead_letter WHERE event_id='event_one'
+                """));
+        assertEquals("1", query(fixture, "SELECT count(*) FROM webhook_delivery_dead_letter"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     void retryWaitStartsAfterTransportFinishes(boolean ioFailure) throws Exception {
         Fixture fixture = fixture();
         Instant startedAt = NOW.plusSeconds(1);

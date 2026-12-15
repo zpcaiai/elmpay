@@ -14,6 +14,15 @@ import javax.sql.DataSource;
 
 /** PostgreSQL outbox repository with leases, retry scheduling and a durable dead-letter table. */
 public final class DataSourceWebhookOutbox implements WebhookDeliveryService.Outbox {
+    private static final String DUE_DELIVERIES = """
+            FROM webhook_delivery_outbox o
+            JOIN webhook_endpoint e
+              ON e.tenant_id=o.tenant_id AND e.endpoint_id=o.endpoint_id AND e.project_id=o.project_id
+            WHERE o.tenant_id=? AND e.status='ACTIVE'
+              AND ((o.state IN ('PENDING','RETRY') AND o.next_attempt_at<=?)
+                OR (o.state='IN_FLIGHT' AND o.lease_until<=?))
+            """;
+
     private final DataSource dataSource;
 
     public DataSourceWebhookOutbox(DataSource dataSource) {
@@ -198,22 +207,19 @@ public final class DataSourceWebhookOutbox implements WebhookDeliveryService.Out
         if (!leaseUntil.isAfter(now)) {
             throw new IllegalArgumentException("leaseUntil must be after now");
         }
-        String select = "SELECT o.delivery_id, o.project_id, o.endpoint_id, e.endpoint_uri, "
-                + "o.event_id, o.event_type, o.payload, o.attempt_count, e.max_attempts "
-                + "FROM webhook_delivery_outbox o JOIN webhook_endpoint e "
-                + "ON e.tenant_id=o.tenant_id AND e.endpoint_id=o.endpoint_id "
-                + "AND e.project_id=o.project_id "
-                + "WHERE o.tenant_id=? AND e.status='ACTIVE' AND "
-                + "((o.state IN ('PENDING','RETRY') AND o.next_attempt_at<=?) "
-                + "OR (o.state='IN_FLIGHT' AND o.lease_until<=?)) "
-                + "ORDER BY o.next_attempt_at, o.delivery_id FOR UPDATE OF o SKIP LOCKED LIMIT 1";
+        String select = """
+                SELECT o.delivery_id, o.project_id, o.endpoint_id, e.endpoint_uri,
+                       o.event_id, o.event_type, o.payload, o.attempt_count, e.max_attempts
+                """ + DUE_DELIVERIES + """
+                  AND o.attempt_count < e.max_attempts
+                ORDER BY o.next_attempt_at, o.delivery_id FOR UPDATE OF o SKIP LOCKED LIMIT 1
+                """;
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             setTenant(connection, tenantId);
             try (PreparedStatement statement = connection.prepareStatement(select)) {
-                statement.setString(1, tenantId);
-                statement.setTimestamp(2, Timestamp.from(now));
-                statement.setTimestamp(3, Timestamp.from(now));
+                retireOneExhaustedDelivery(connection, tenantId, now);
+                bindDueDeliveries(statement, tenantId, now);
                 try (ResultSet rows = statement.executeQuery()) {
                     if (!rows.next()) {
                         connection.commit();
@@ -267,6 +273,49 @@ public final class DataSourceWebhookOutbox implements WebhookDeliveryService.Out
         } catch (SQLException exception) {
             throw new IllegalStateException("unable to claim webhook delivery", exception);
         }
+    }
+
+    private static void retireOneExhaustedDelivery(Connection connection, String tenantId, Instant now)
+            throws SQLException {
+        // Endpoint limits may change between attempts. Keep the prior attempt count and
+        // write its dead-letter history in the same statement that clears the lease.
+        String sql = """
+                WITH exhausted AS (
+                    SELECT o.tenant_id, o.delivery_id
+                """ + DUE_DELIVERIES + """
+                      AND o.attempt_count >= e.max_attempts
+                    ORDER BY o.next_attempt_at, o.delivery_id FOR UPDATE OF o SKIP LOCKED LIMIT 1
+                ), retired AS (
+                    UPDATE webhook_delivery_outbox o
+                       SET state='DEAD', last_status_code=COALESCE(o.last_status_code, 0),
+                           last_error_code='ATTEMPT_LIMIT_REACHED', updated_at=?,
+                           lease_owner=NULL, lease_until=NULL
+                      FROM exhausted x
+                     WHERE o.tenant_id=x.tenant_id AND o.delivery_id=x.delivery_id
+                    RETURNING o.delivery_id, o.tenant_id, o.project_id, o.endpoint_id,
+                              o.event_id, o.event_type, o.payload, o.attempt_count,
+                              o.last_status_code, o.last_error_code, o.updated_at, o.recovery_round
+                )
+                INSERT INTO webhook_delivery_dead_letter
+                    (delivery_id, tenant_id, project_id, endpoint_id, event_id, event_type,
+                     payload, attempt_count, final_status_code, final_error_code, failed_at, recovery_round)
+                SELECT delivery_id, tenant_id, project_id, endpoint_id, event_id, event_type,
+                       payload, attempt_count, last_status_code, last_error_code, updated_at, recovery_round
+                  FROM retired
+                """;
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            bindDueDeliveries(statement, tenantId, now);
+            statement.setTimestamp(4, Timestamp.from(now));
+            statement.executeUpdate();
+        }
+    }
+
+    private static void bindDueDeliveries(PreparedStatement statement, String tenantId, Instant now)
+            throws SQLException {
+        Timestamp dueAt = Timestamp.from(now);
+        statement.setString(1, tenantId);
+        statement.setTimestamp(2, dueAt);
+        statement.setTimestamp(3, dueAt);
     }
 
     @Override
