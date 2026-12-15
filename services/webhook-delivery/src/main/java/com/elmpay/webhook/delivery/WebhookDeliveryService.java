@@ -530,8 +530,8 @@ public final class WebhookDeliveryService {
     }
 
     public Outcome deliverNext() {
-        Instant now = Instant.now(clock);
-        Optional<Delivery> claimed = outbox.claim(tenantId, now, now.plus(leaseDuration));
+        Instant startedAt = clock.instant();
+        Optional<Delivery> claimed = outbox.claim(tenantId, startedAt, startedAt.plus(leaseDuration));
         if (claimed.isEmpty()) {
             return Outcome.IDLE;
         }
@@ -542,16 +542,15 @@ public final class WebhookDeliveryService {
         }
         try {
             EndpointPolicy.ValidatedEndpoint endpoint = endpointPolicy.validate(delivery.endpoint());
-            SigningKey key = keyRing.current(delivery.projectId(), now);
-            String timestamp = Long.toString(now.getEpochSecond());
+            SigningKey key = keyRing.current(delivery.projectId(), startedAt);
+            long timestamp = startedAt.getEpochSecond();
             byte[] payload = delivery.payload();
             HttpResult response;
             try {
                 byte[] signingSecret = key.secret();
                 String signatureHeader;
                 try {
-                    signatureHeader = signingHeader(now.getEpochSecond(), signingSecret,
-                            payload);
+                    signatureHeader = signingHeader(timestamp, signingSecret, payload);
                 } finally {
                     java.util.Arrays.fill(signingSecret, (byte) 0);
                 }
@@ -560,7 +559,7 @@ public final class WebhookDeliveryService {
                 headers.put("User-Agent", "elmpay-webhook-delivery/1");
                 headers.put("X-Elmpay-Event-Id", delivery.eventId());
                 headers.put("X-Elmpay-Event-Type", delivery.eventType());
-                headers.put("X-Elmpay-Timestamp", timestamp);
+                headers.put("X-Elmpay-Timestamp", Long.toString(timestamp));
                 headers.put("X-Elmpay-Key-Id", key.keyId());
                 headers.put("X-Elmpay-Signature", signatureHeader);
                 try (OutboundRequest request = new OutboundRequest(endpoint, headers, payload,
@@ -570,36 +569,38 @@ public final class WebhookDeliveryService {
             } finally {
                 java.util.Arrays.fill(payload, (byte) 0);
             }
+            Instant completedAt = clock.instant();
             if (response.statusCode() >= 200 && response.statusCode() < 300) {
-                outbox.markDelivered(delivery, response.statusCode(), now);
+                outbox.markDelivered(delivery, response.statusCode(), completedAt);
                 return Outcome.DELIVERED;
             }
             if (response.statusCode() >= 300 && response.statusCode() < 400) {
-                outbox.deadLetter(delivery, response.statusCode(), "HTTP_REDIRECT_FORBIDDEN", now);
+                outbox.deadLetter(delivery, response.statusCode(), "HTTP_REDIRECT_FORBIDDEN", completedAt);
                 return Outcome.DEAD_LETTERED;
             }
             if (!retryable(response.statusCode())) {
-                outbox.deadLetter(delivery, response.statusCode(), "HTTP_TERMINAL", now);
+                outbox.deadLetter(delivery, response.statusCode(), "HTTP_TERMINAL", completedAt);
                 return Outcome.DEAD_LETTERED;
             }
-            return retryOrDeadLetter(delivery, response.statusCode(), "HTTP_RETRYABLE", now);
+            return retryOrDeadLetter(delivery, response.statusCode(), "HTTP_RETRYABLE", completedAt);
         } catch (SecurityException exception) {
-            outbox.deadLetter(delivery, 0, "SECURITY_POLICY", now);
+            outbox.deadLetter(delivery, 0, "SECURITY_POLICY", clock.instant());
             return Outcome.DEAD_LETTERED;
         } catch (IOException exception) {
-            return retryOrDeadLetter(delivery, 0, "TRANSPORT_IO", now);
+            return retryOrDeadLetter(delivery, 0, "TRANSPORT_IO", clock.instant());
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
-            return retryOrDeadLetter(delivery, 0, "TRANSPORT_INTERRUPTED", now);
+            return retryOrDeadLetter(delivery, 0, "TRANSPORT_INTERRUPTED", clock.instant());
         } finally {
             delivery.close();
         }
     }
 
-    private Outcome retryOrDeadLetter(Delivery delivery, int statusCode, String errorCode, Instant now) {
+    private Outcome retryOrDeadLetter(Delivery delivery, int statusCode, String errorCode,
+            Instant completedAt) {
         int attempted = delivery.attemptCount() + 1;
         if (attempted >= delivery.maxAttempts()) {
-            outbox.deadLetter(delivery, statusCode, errorCode, now);
+            outbox.deadLetter(delivery, statusCode, errorCode, completedAt);
             return Outcome.DEAD_LETTERED;
         }
         long multiplier = 1L << Math.min(delivery.attemptCount(), 20);
@@ -612,7 +613,7 @@ public final class WebhookDeliveryService {
         if (delay.compareTo(maximumBackoff) > 0) {
             delay = maximumBackoff;
         }
-        outbox.reschedule(delivery, statusCode, errorCode, clock.instant().plus(delay));
+        outbox.reschedule(delivery, statusCode, errorCode, completedAt.plus(delay));
         return Outcome.RETRY_SCHEDULED;
     }
 

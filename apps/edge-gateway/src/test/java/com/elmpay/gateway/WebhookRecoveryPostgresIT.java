@@ -2,6 +2,7 @@ package com.elmpay.gateway;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -25,6 +26,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.InstantSource;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -40,6 +42,7 @@ import javax.sql.DataSource;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /** Real repository classes, PostgreSQL transactions and FORCE RLS; no network/provider acceptance. */
@@ -95,10 +98,92 @@ final class WebhookRecoveryPostgresIT {
         Instant startedAt = NOW.plusSeconds(1);
         Instant finishedAt = startedAt.plusSeconds(8);
         Instant retryAt = finishedAt.plusSeconds(5);
+        var outbox = new DataSourceWebhookOutbox(new RealDatabase(WORKER));
+        assertEquals(WebhookDeliveryService.Outcome.RETRY_SCHEDULED,
+                deliverWithTimedTransport(fixture, outbox, startedAt, finishedAt, request -> {
+                    if (ioFailure) {
+                        throw new IOException("synthetic transport failure");
+                    }
+                    return new WebhookDeliveryService.HttpResult(503, Map.of());
+                }));
+        assertEquals("RETRY:1:1", state(fixture));
+        assertTrue(outbox.claim(fixture.tenant(), retryAt.minusSeconds(1),
+                retryAt.plusSeconds(30)).isEmpty());
+        try (var next = outbox.claim(fixture.tenant(), retryAt, retryAt.plusSeconds(30)).orElseThrow()) {
+            assertEquals(fixture.id(), next.deliveryId());
+            assertEquals(1, next.attemptCount());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "204, 204,",
+        "302, 302, HTTP_REDIRECT_FORBIDDEN",
+        "400, 400, HTTP_TERMINAL",
+        "503, 503, HTTP_RETRYABLE",
+        "0, 0, TRANSPORT_IO",
+        "-1, 0, SECURITY_POLICY"
+    })
+    void terminalOutcomePersistsTransportCompletionTime(int responseCode, int expectedStatus,
+            String expectedError) throws Exception {
+        Fixture fixture = fixture();
+        Instant startedAt = NOW.plusSeconds(2).truncatedTo(ChronoUnit.SECONDS);
+        Instant finishedAt = startedAt.plusSeconds(8);
+        var outbox = new DataSourceWebhookOutbox(new RealDatabase(WORKER));
+        try (var first = outbox.claim(fixture.tenant(), NOW, NOW.plusSeconds(30)).orElseThrow()) {
+            outbox.reschedule(first, 503, "HTTP_RETRYABLE", startedAt);
+        }
+
+        var outcome = deliverWithTimedTransport(fixture, outbox, startedAt, finishedAt, request -> {
+            if (responseCode == 0) {
+                throw new IOException("synthetic transport failure");
+            }
+            if (responseCode == -1) {
+                throw new SecurityException("synthetic policy rejection");
+            }
+            return new WebhookDeliveryService.HttpResult(responseCode, Map.of());
+        });
+        boolean delivered = expectedError == null;
+        assertEquals(delivered ? WebhookDeliveryService.Outcome.DELIVERED
+                : WebhookDeliveryService.Outcome.DEAD_LETTERED, outcome);
+        assertEquals(delivered ? "DELIVERED:1:2" : "DEAD:1:2", state(fixture));
+        try (Connection connection = tenant(fixture); Statement sql = connection.createStatement();
+                ResultSet row = sql.executeQuery("""
+                        SELECT updated_at, delivered_at, last_status_code, last_error_code
+                        FROM webhook_delivery_outbox
+                        """)) {
+            assertTrue(row.next());
+            assertEquals(finishedAt, row.getTimestamp("updated_at").toInstant());
+            assertEquals(expectedStatus, row.getInt("last_status_code"));
+            assertEquals(expectedError, row.getString("last_error_code"));
+            if (delivered) {
+                assertEquals(finishedAt, row.getTimestamp("delivered_at").toInstant());
+            } else {
+                assertNull(row.getTimestamp("delivered_at"));
+            }
+        }
+        try (Connection connection = tenant(fixture); Statement sql = connection.createStatement();
+                ResultSet row = sql.executeQuery("""
+                        SELECT failed_at, final_status_code, final_error_code, attempt_count
+                        FROM webhook_delivery_dead_letter
+                        """)) {
+            if (!delivered) {
+                assertTrue(row.next());
+                assertEquals(finishedAt, row.getTimestamp("failed_at").toInstant());
+                assertEquals(expectedStatus, row.getInt("final_status_code"));
+                assertEquals(expectedError, row.getString("final_error_code"));
+                assertEquals(2, row.getInt("attempt_count"));
+            }
+            assertFalse(row.next());
+        }
+    }
+
+    private static WebhookDeliveryService.Outcome deliverWithTimedTransport(Fixture fixture,
+            DataSourceWebhookOutbox outbox, Instant startedAt, Instant finishedAt,
+            WebhookDeliveryService.Transport transport) {
         var time = new AtomicReference<>(startedAt);
         InstantSource source = time::get;
         Clock clock = source.withZone(ZoneOffset.UTC);
-        var outbox = new DataSourceWebhookOutbox(new RealDatabase(WORKER));
         var endpoint = new WebhookDeliveryService.EndpointPolicy(Set.of("example.com"),
                 host -> new InetAddress[] {InetAddress.getByAddress(new byte[] {8, 8, 8, 8})});
         try (var key = new WebhookDeliveryService.SigningKey("project_one", "key_one", new byte[32],
@@ -108,21 +193,11 @@ final class WebhookRecoveryPostgresIT {
                 assertEquals(Long.toString(startedAt.getEpochSecond()),
                         request.headers().get("X-Elmpay-Timestamp"));
                 time.set(finishedAt);
-                if (ioFailure) {
-                    throw new IOException("synthetic transport failure");
-                }
-                return new WebhookDeliveryService.HttpResult(503, Map.of());
+                return transport.send(request);
             }, endpoint, ring, Duration.ofSeconds(10), Duration.ofSeconds(30),
                     Duration.ofSeconds(5), Duration.ofMinutes(1), clock);
 
-            assertEquals(WebhookDeliveryService.Outcome.RETRY_SCHEDULED, service.deliverNext());
-        }
-        assertEquals("RETRY:1:1", state(fixture));
-        assertTrue(outbox.claim(fixture.tenant(), retryAt.minusSeconds(1),
-                retryAt.plusSeconds(30)).isEmpty());
-        try (var next = outbox.claim(fixture.tenant(), retryAt, retryAt.plusSeconds(30)).orElseThrow()) {
-            assertEquals(fixture.id(), next.deliveryId());
-            assertEquals(1, next.attemptCount());
+            return service.deliverNext();
         }
     }
 
