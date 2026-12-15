@@ -24,6 +24,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import javax.net.ssl.SNIHostName;
@@ -164,11 +165,18 @@ public final class WebhookDeliveryService {
         private static final int MAX_RESPONSE_HEADER_BYTES = 65_536;
         private final Duration connectTimeout;
         private final SSLSocketFactory socketFactory;
+        private final Supplier<Socket> connections;
 
         public JdkTransport(Duration connectTimeout) {
+            this(connectTimeout, Socket::new, (SSLSocketFactory) SSLSocketFactory.getDefault());
+        }
+
+        JdkTransport(Duration connectTimeout, Supplier<Socket> connections,
+                SSLSocketFactory socketFactory) {
             positive(connectTimeout, "connectTimeout");
             this.connectTimeout = connectTimeout;
-            this.socketFactory = (SSLSocketFactory) SSLSocketFactory.getDefault();
+            this.connections = Objects.requireNonNull(connections, "connections");
+            this.socketFactory = Objects.requireNonNull(socketFactory, "socketFactory");
         }
 
         @Override
@@ -180,42 +188,57 @@ public final class WebhookDeliveryService {
                     throw new SecurityException(
                             "validated webhook address became non-public before connect");
                 }
+                SSLSocket tls;
                 try {
-                    return sendPinned(request, address);
+                    tls = connectPinned(request, address);
                 } catch (IOException exception) {
                     if (failure == null) {
                         failure = exception;
                     } else {
                         failure.addSuppressed(exception);
                     }
+                    continue;
+                }
+                // After writing starts, an I/O error can follow a completed POST.
+                // Let the durable retry policy handle that uncertain result.
+                try (tls) {
+                    writeRequest(tls.getOutputStream(), request);
+                    return readResponse(tls.getInputStream());
                 }
             }
             throw failure == null ? new IOException("webhook endpoint has no pinned addresses")
                     : failure;
         }
 
-        private HttpResult sendPinned(OutboundRequest request, InetAddress address)
+        private SSLSocket connectPinned(OutboundRequest request, InetAddress address)
                 throws IOException {
             EndpointPolicy.ValidatedEndpoint target = request.target();
             int connectMilliseconds = timeoutMilliseconds(connectTimeout);
             int requestMilliseconds = timeoutMilliseconds(request.timeout());
-            try (Socket connection = new Socket()) {
+            Socket connection = connections.get();
+            SSLSocket tls = null;
+            try {
                 connection.connect(new InetSocketAddress(address, target.port()),
                         connectMilliseconds);
                 connection.setSoTimeout(requestMilliseconds);
-                try (SSLSocket tls = (SSLSocket) socketFactory.createSocket(connection,
-                        target.host(), target.port(), true)) {
-                    tls.setEnabledProtocols(new String[] {"TLSv1.3"});
-                    SSLParameters parameters = tls.getSSLParameters();
-                    parameters.setEndpointIdentificationAlgorithm("HTTPS");
-                    parameters.setServerNames(List.of(new SNIHostName(target.host())));
-                    parameters.setApplicationProtocols(new String[] {"http/1.1"});
-                    tls.setSSLParameters(parameters);
-                    tls.setUseClientMode(true);
-                    tls.startHandshake();
-                    writeRequest(tls.getOutputStream(), request);
-                    return readResponse(tls.getInputStream());
+                tls = (SSLSocket) socketFactory.createSocket(connection,
+                        target.host(), target.port(), true);
+                tls.setEnabledProtocols(new String[] {"TLSv1.3"});
+                SSLParameters parameters = tls.getSSLParameters();
+                parameters.setEndpointIdentificationAlgorithm("HTTPS");
+                parameters.setServerNames(List.of(new SNIHostName(target.host())));
+                parameters.setApplicationProtocols(new String[] {"http/1.1"});
+                tls.setSSLParameters(parameters);
+                tls.setUseClientMode(true);
+                tls.startHandshake();
+                return tls;
+            } catch (IOException | RuntimeException failure) {
+                try {
+                    (tls == null ? connection : tls).close();
+                } catch (IOException closeFailure) {
+                    failure.addSuppressed(closeFailure);
                 }
+                throw failure;
             }
         }
 
