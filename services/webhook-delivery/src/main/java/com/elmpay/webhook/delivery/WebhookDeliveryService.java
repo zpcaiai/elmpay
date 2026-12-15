@@ -376,6 +376,12 @@ public final class WebhookDeliveryService {
         void reschedule(Delivery delivery, int statusCode, String errorCode,
                 Instant nextAttemptAt);
 
+        /** Passes the observed completion time to stores that record attempt timestamps. */
+        default void reschedule(Delivery delivery, int statusCode, String errorCode,
+                Instant completedAt, Instant nextAttemptAt) {
+            reschedule(delivery, statusCode, errorCode, nextAttemptAt);
+        }
+
         void deadLetter(Delivery delivery, int statusCode, String errorCode, Instant failedAt);
     }
 
@@ -705,7 +711,7 @@ public final class WebhookDeliveryService {
         if (delay.compareTo(maximumBackoff) > 0) {
             delay = maximumBackoff;
         }
-        outbox.reschedule(delivery, statusCode, errorCode, completedAt.plus(delay));
+        outbox.reschedule(delivery, statusCode, errorCode, completedAt, completedAt.plus(delay));
         return Outcome.RETRY_SCHEDULED;
     }
 

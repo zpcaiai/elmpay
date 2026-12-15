@@ -330,6 +330,18 @@ public final class DataSourceWebhookOutbox implements WebhookDeliveryService.Out
     public void reschedule(WebhookDeliveryService.Delivery delivery, int statusCode,
             String errorCode,
             Instant nextAttemptAt) {
+        rescheduleWithTimestamp(delivery, statusCode, errorCode, null, nextAttemptAt);
+    }
+
+    @Override
+    public void reschedule(WebhookDeliveryService.Delivery delivery, int statusCode,
+            String errorCode, Instant completedAt, Instant nextAttemptAt) {
+        rescheduleWithTimestamp(delivery, statusCode, errorCode,
+                Timestamp.from(Objects.requireNonNull(completedAt, "completedAt")), nextAttemptAt);
+    }
+
+    private void rescheduleWithTimestamp(WebhookDeliveryService.Delivery delivery, int statusCode,
+            String errorCode, Timestamp completedAt, Instant nextAttemptAt) {
         requireLease(delivery);
         String tenantId = delivery.tenantId();
         validateId(tenantId, "tenantId");
@@ -337,16 +349,17 @@ public final class DataSourceWebhookOutbox implements WebhookDeliveryService.Out
         Objects.requireNonNull(nextAttemptAt, "nextAttemptAt");
         String sql = "UPDATE webhook_delivery_outbox SET state='RETRY', attempt_count=attempt_count+1, "
                 + "last_status_code=?, last_error_code=?, next_attempt_at=?, lease_until=NULL, "
-                + "lease_owner=NULL, updated_at=now() WHERE tenant_id=? AND delivery_id=? "
+                + "lease_owner=NULL, updated_at=COALESCE(?, now()) WHERE tenant_id=? AND delivery_id=? "
                 + "AND state='IN_FLIGHT' AND lease_owner=? AND fencing_token=?";
         executeUpdate(tenantId, sql, statement -> {
             statement.setInt(1, statusCode);
             statement.setString(2, errorCode);
             statement.setTimestamp(3, Timestamp.from(nextAttemptAt));
-            statement.setString(4, tenantId);
-            statement.setLong(5, delivery.deliveryId());
-            statement.setString(6, delivery.leaseOwner());
-            statement.setLong(7, delivery.fencingToken());
+            statement.setTimestamp(4, completedAt);
+            statement.setString(5, tenantId);
+            statement.setLong(6, delivery.deliveryId());
+            statement.setString(7, delivery.leaseOwner());
+            statement.setLong(8, delivery.fencingToken());
         });
     }
 

@@ -280,6 +280,45 @@ final class WebhookRecoveryPostgresIT {
     }
 
     @ParameterizedTest
+    @CsvSource({
+        "429, 19, HTTP_RETRYABLE",
+        "503, 5, HTTP_RETRYABLE",
+        "0, 5, TRANSPORT_IO"
+    })
+    void retryRowUsesAttemptCompletionForBothTimestamps(int status, long delaySeconds, String errorCode)
+            throws Exception {
+        Fixture fixture = fixture();
+        Instant completedAt = NOW.plusSeconds(10).truncatedTo(ChronoUnit.SECONDS);
+        var outbox = new DataSourceWebhookOutbox(new RealDatabase(WORKER));
+        var outcome = deliverWithTimedTransport(fixture, outbox, completedAt.minusSeconds(8), completedAt,
+                request -> {
+                    if (status == 0) {
+                        throw new IOException("fixture transport failure");
+                    }
+                    Map<String, List<String>> headers = status == 429
+                            ? Map.of("Retry-After", List.of("19")) : Map.of();
+                    return new WebhookDeliveryService.HttpResult(status, headers);
+                });
+
+        assertEquals(WebhookDeliveryService.Outcome.RETRY_SCHEDULED, outcome);
+        try (Connection connection = tenant(fixture); Statement sql = connection.createStatement();
+                ResultSet row = sql.executeQuery("""
+                        SELECT updated_at, next_attempt_at, attempt_count, last_status_code,
+                               last_error_code, lease_owner, lease_until
+                          FROM webhook_delivery_outbox
+                        """)) {
+            assertTrue(row.next());
+            assertEquals(completedAt.plusSeconds(delaySeconds), row.getTimestamp("next_attempt_at").toInstant());
+            assertEquals(1, row.getInt("attempt_count"));
+            assertEquals(status, row.getInt("last_status_code"));
+            assertEquals(errorCode, row.getString("last_error_code"));
+            assertNull(row.getString("lease_owner"));
+            assertNull(row.getTimestamp("lease_until"));
+            assertEquals(completedAt, row.getTimestamp("updated_at").toInstant());
+        }
+    }
+
+    @ParameterizedTest
     @MethodSource("retryAfterCases")
     void retryAfterPersistsBoundedDelayFromResponseCompletion(int status, Map<String, List<String>> headers,
             long expectedDelaySeconds) throws Exception {
