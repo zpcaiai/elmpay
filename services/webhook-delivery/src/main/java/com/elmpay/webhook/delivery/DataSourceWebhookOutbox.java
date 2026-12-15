@@ -170,7 +170,7 @@ public final class DataSourceWebhookOutbox implements WebhookDeliveryService.Out
                      attempt_count, next_attempt_at, created_at, updated_at)
                 SELECT tenant_id, project_id, endpoint_id, ?, ?, ?, 'PENDING', 0, ?, ?, ?
                   FROM webhook_endpoint
-                 WHERE tenant_id=? AND project_id=? AND endpoint_id=?
+                 WHERE tenant_id=? AND project_id=? AND endpoint_id=? AND status='ACTIVE'
                 ON CONFLICT (tenant_id, endpoint_id, event_id) DO NOTHING
                 """;
         try (Connection connection = dataSource.getConnection()) {

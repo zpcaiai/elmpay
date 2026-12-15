@@ -59,6 +59,7 @@ final class WebhookRecoveryPostgresIT {
     private static final String SUFFIX = UUID.randomUUID().toString().replace("-", "");
     private static final String SCHEMA = "p1_recovery_" + SUFFIX;
     private static final String ADMIN = "p1_recovery_admin_" + SUFFIX;
+    private static final String FANOUT = "p1_recovery_fanout_" + SUFFIX;
     private static final String WORKER = "p1_recovery_worker_" + SUFFIX;
     private static String url;
     private static Path repo;
@@ -84,10 +85,13 @@ final class WebhookRecoveryPostgresIT {
                 }
             }
             sql.execute("CREATE ROLE " + ADMIN + " NOLOGIN NOSUPERUSER NOBYPASSRLS");
+            sql.execute("CREATE ROLE " + FANOUT + " NOLOGIN NOSUPERUSER NOBYPASSRLS");
             sql.execute("CREATE ROLE " + WORKER + " NOLOGIN NOSUPERUSER NOBYPASSRLS");
-            sql.execute("GRANT USAGE ON SCHEMA " + SCHEMA + " TO " + ADMIN + "," + WORKER);
+            sql.execute("GRANT USAGE ON SCHEMA " + SCHEMA + " TO " + ADMIN + "," + FANOUT + "," + WORKER);
             sql.execute("GRANT SELECT,INSERT,UPDATE ON ALL TABLES IN SCHEMA " + SCHEMA + " TO " + ADMIN);
             sql.execute("GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA " + SCHEMA + " TO " + ADMIN);
+            sql.execute("GRANT SELECT ON webhook_endpoint TO " + FANOUT);
+            sql.execute("GRANT SELECT,INSERT ON webhook_delivery_outbox TO " + FANOUT);
             sql.execute("GRANT SELECT ON webhook_endpoint, webhook_signing_key TO " + WORKER);
             sql.execute("GRANT SELECT,UPDATE ON webhook_delivery_outbox TO " + WORKER);
             sql.execute("GRANT INSERT ON webhook_delivery_dead_letter TO " + WORKER);
@@ -114,6 +118,42 @@ final class WebhookRecoveryPostgresIT {
         assertFalse(outbox.enqueue(fixture.tenant(), "project_one", "endpoint_one", "event_two",
                 "payment.succeeded", payload, NOW));
         assertEquals("2", query(fixture, "SELECT count(*) FROM webhook_delivery_outbox"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"PAUSED", "REVOKED"})
+    void aRetainedEndpointIdCannotEnqueueAfterDeactivation(String status) throws Exception {
+        Fixture fixture = fixture();
+        var admin = new DataSourceWebhookOutbox(new RealDatabase(ADMIN));
+        var fanout = new DataSourceWebhookOutbox(new RealDatabase(FANOUT));
+        var worker = new DataSourceWebhookOutbox(new RealDatabase(WORKER));
+        String endpointId = query(fixture, "SELECT endpoint_id FROM webhook_endpoint WHERE status='ACTIVE'");
+        byte[] payload = "{}".getBytes(StandardCharsets.UTF_8);
+        Instant now = NOW.plusSeconds(2);
+
+        admin.setEndpointStatus(fixture.tenant(), endpointId, status,
+                "actor_one", "approver_one", "fixture", "endpoint_stop", NOW.plusSeconds(1));
+
+        assertFalse(fanout.enqueue(fixture.tenant(), "project_one", endpointId, "event_during_stop",
+                "payment.succeeded", payload, now));
+        assertEquals("1", query(fixture, "SELECT count(*) FROM webhook_delivery_outbox"));
+        assertTrue(worker.claim(fixture.tenant(), now, now.plusSeconds(30)).isEmpty());
+
+        if ("PAUSED".equals(status)) {
+            Instant resumedAt = now.plusSeconds(1);
+            admin.setEndpointStatus(fixture.tenant(), endpointId, "ACTIVE",
+                    "actor_one", "approver_one", "fixture", "endpoint_resume", resumedAt);
+            try (var pending = worker.claim(fixture.tenant(), resumedAt,
+                    resumedAt.plusSeconds(30)).orElseThrow()) {
+                assertEquals("event_one", pending.eventId());
+                worker.markDelivered(pending, 204, resumedAt);
+            }
+            assertTrue(worker.claim(fixture.tenant(), resumedAt, resumedAt.plusSeconds(30)).isEmpty());
+            assertTrue(fanout.enqueue(fixture.tenant(), "project_one", endpointId, "event_after_resume",
+                    "payment.succeeded", payload, resumedAt));
+            assertFalse(fanout.enqueue(fixture.tenant(), "project_one", endpointId, "event_after_resume",
+                    "payment.succeeded", payload, resumedAt));
+        }
     }
 
     @Test
