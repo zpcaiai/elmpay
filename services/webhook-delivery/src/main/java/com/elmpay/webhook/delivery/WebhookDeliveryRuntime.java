@@ -267,8 +267,7 @@ public final class WebhookDeliveryRuntime {
 
     public WebhookDeliveryService.Outcome runOnce(String tenantId) {
         requireId(tenantId, "tenantId");
-        Instant now = clock.instant();
-        Configuration configuration = configurationSource.load(tenantId, now);
+        Configuration configuration = configurationSource.load(tenantId, clock.instant());
         if (configuration.approvedHosts().isEmpty()) {
             return WebhookDeliveryService.Outcome.IDLE;
         }
@@ -279,7 +278,7 @@ public final class WebhookDeliveryRuntime {
                 SecretLease lease = secretResolver.lease(tenantId, descriptor,
                         settings.maximumSecretLease());
                 leases.add(lease);
-                byte[] secret = lease.require(descriptor, tenantId, now,
+                byte[] secret = lease.require(descriptor, tenantId, clock.instant(),
                         settings.maximumSecretLease());
                 try {
                     keys.add(new WebhookDeliveryService.SigningKey(descriptor.projectId(),

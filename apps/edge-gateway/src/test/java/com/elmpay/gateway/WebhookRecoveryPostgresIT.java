@@ -568,6 +568,42 @@ final class WebhookRecoveryPostgresIT {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"0, false", "1, true", "120, true", "121, false"})
+    void validatesSigningSecretLifetimeWhenResolverReturns(long lifetimeSeconds, boolean valid)
+            throws Exception {
+        Fixture fixture = fixture();
+        try (Connection connection = tenant(fixture)) {
+            insertActiveSigningKey(connection, "project_one", "key_one");
+            connection.commit();
+        }
+        var database = new RealDatabase(WORKER);
+        var outbox = new DataSourceWebhookOutbox(database);
+        try (var pending = outbox.claim(fixture.tenant(), NOW, NOW.plusSeconds(30)).orElseThrow()) {
+            outbox.reschedule(pending, 503, "HTTP_RETRYABLE", NOW.plusSeconds(60));
+        }
+        String retryState = state(fixture);
+        Instant receivedAt = NOW.plusSeconds(8);
+        var time = new AtomicReference<>(NOW);
+        InstantSource source = time::get;
+        var runtime = new WebhookDeliveryRuntime(database,
+                new WebhookDeliveryRuntime.JdbcConfigurationSource(database),
+                (tenant, descriptor, maximumLifetime) -> {
+                    assertEquals(Duration.ofSeconds(120), maximumLifetime);
+                    time.set(receivedAt);
+                    return new WebhookDeliveryRuntime.SecretLease(tenant, descriptor.projectId(),
+                            descriptor.keyId(), descriptor.secretReference(), "lease_one",
+                            receivedAt.plusSeconds(lifetimeSeconds), new byte[32]);
+                }, WebhookDeliveryRuntime.Settings.productionDefaults(), source.withZone(ZoneOffset.UTC));
+
+        if (valid) {
+            assertEquals(WebhookDeliveryService.Outcome.IDLE, runtime.runOnce(fixture.tenant()));
+        } else {
+            assertThrows(SecurityException.class, () -> runtime.runOnce(fixture.tenant()));
+        }
+        assertEquals(retryState, state(fixture));
+    }
+
     private static void insertActiveSigningKey(Connection connection, String projectId, String keyId)
             throws SQLException {
         try (var statement = connection.prepareStatement("""
