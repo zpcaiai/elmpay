@@ -18,7 +18,9 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -63,7 +65,7 @@ final class WebhookRecoveryPostgresIT {
             sql.execute("GRANT USAGE ON SCHEMA " + SCHEMA + " TO " + ADMIN + "," + WORKER);
             sql.execute("GRANT SELECT,INSERT,UPDATE ON ALL TABLES IN SCHEMA " + SCHEMA + " TO " + ADMIN);
             sql.execute("GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA " + SCHEMA + " TO " + ADMIN);
-            sql.execute("GRANT SELECT ON webhook_endpoint TO " + WORKER);
+            sql.execute("GRANT SELECT ON webhook_endpoint, webhook_signing_key TO " + WORKER);
             sql.execute("GRANT SELECT,UPDATE ON webhook_delivery_outbox TO " + WORKER);
             sql.execute("GRANT INSERT ON webhook_delivery_dead_letter TO " + WORKER);
         }
@@ -72,6 +74,45 @@ final class WebhookRecoveryPostgresIT {
         }
         System.out.println("webhook_recovery_jvm_pid=" + ProcessHandle.current().pid()
                 + " schema=" + SCHEMA + " external_calls=0 channel_acceptance=NOT_RUN");
+    }
+
+    @Test
+    void signingKeyConfigurationUsesAnInclusiveStartAndExclusiveEndForTheTenant() throws Exception {
+        Fixture fixture = fixture();
+        Instant cutover = Instant.parse("2026-01-01T00:00:00Z");
+        try (Connection connection = tenant(fixture); Statement sql = connection.createStatement()) {
+            sql.execute("""
+                    INSERT INTO webhook_signing_key
+                        (tenant_id, project_id, key_id, secret_ref, valid_from, valid_until, status, created_at)
+                    VALUES
+                        (current_setting('app.tenant_id'), 'project_one', 'previous_key', 'kms://previous',
+                         '2025-12-01T00:00:00Z', '2026-01-01T00:00:00Z', 'OVERLAP', now()),
+                        (current_setting('app.tenant_id'), 'project_one', 'current_key', 'kms://current',
+                         '2026-01-01T00:00:00Z', '2026-02-01T00:00:00Z', 'ACTIVE', now()),
+                        (current_setting('app.tenant_id'), 'project_one', 'revoked_key', 'kms://revoked',
+                         '2025-12-01T00:00:00Z', '2026-02-01T00:00:00Z', 'REVOKED', now())
+                    """);
+            connection.commit();
+        }
+
+        Object source = Class.forName("com.elmpay.webhook.delivery.WebhookDeliveryRuntime$JdbcConfigurationSource")
+                .getConstructor(DataSource.class).newInstance(new RealDatabase(WORKER));
+        Object before = call(source, "load", fixture.tenant(), cutover.minusSeconds(1));
+        List<?> beforeKeys = (List<?>) call(before, "keys");
+        assertEquals(1, beforeKeys.size());
+        assertEquals("previous_key", call(beforeKeys.getFirst(), "keyId"));
+        assertEquals(cutover, call(beforeKeys.getFirst(), "validUntil"));
+
+        Object atCutover = call(source, "load", fixture.tenant(), cutover);
+        List<?> currentKeys = (List<?>) call(atCutover, "keys");
+        assertEquals(Set.of("example.com"), call(atCutover, "approvedHosts"));
+        assertEquals(1, currentKeys.size());
+        assertEquals("current_key", call(currentKeys.getFirst(), "keyId"));
+        assertEquals(cutover, call(currentKeys.getFirst(), "validFrom"));
+
+        Object otherTenant = call(source, "load", "other_tenant", cutover);
+        assertEquals(Set.of(), call(otherTenant, "approvedHosts"));
+        assertEquals(List.of(), call(otherTenant, "keys"));
     }
 
     @Test

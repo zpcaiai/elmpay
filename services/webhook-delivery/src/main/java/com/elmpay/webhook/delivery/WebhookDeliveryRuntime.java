@@ -8,6 +8,8 @@ import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -188,8 +190,9 @@ public final class WebhookDeliveryRuntime {
                      ORDER BY project_id, valid_from, key_id
                     """)) {
                 statement.setString(1, tenantId);
-                statement.setObject(2, now);
-                statement.setObject(3, now);
+                OffsetDateTime cutoff = now.atOffset(ZoneOffset.UTC);
+                statement.setObject(2, cutoff);
+                statement.setObject(3, cutoff);
                 try (ResultSet result = statement.executeQuery()) {
                     List<KeyDescriptor> values = new ArrayList<>();
                     while (result.next()) {
