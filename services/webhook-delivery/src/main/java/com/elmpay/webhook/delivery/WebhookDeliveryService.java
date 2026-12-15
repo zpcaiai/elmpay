@@ -73,8 +73,17 @@ public final class WebhookDeliveryService {
 
     public record Delivery(long deliveryId, String tenantId, String projectId, String endpointId,
             URI endpoint, String eventId, String eventType, byte[] payload,
-            int attemptCount, int maxAttempts, String leaseOwner, long fencingToken)
+            int attemptCount, int maxAttempts, String leaseOwner, long fencingToken,
+            String approvedHost)
             implements AutoCloseable {
+        public Delivery(long deliveryId, String tenantId, String projectId, String endpointId,
+                URI endpoint, String eventId, String eventType, byte[] payload,
+                int attemptCount, int maxAttempts, String leaseOwner, long fencingToken) {
+            this(deliveryId, tenantId, projectId, endpointId, endpoint, eventId, eventType, payload,
+                    attemptCount, maxAttempts, leaseOwner, fencingToken,
+                    Objects.requireNonNull(endpoint, "endpoint").getHost());
+        }
+
         public Delivery {
             if (deliveryId <= 0) {
                 throw new IllegalArgumentException("deliveryId must be positive");
@@ -448,6 +457,10 @@ public final class WebhookDeliveryService {
         }
 
         public ValidatedEndpoint validate(URI endpoint) {
+            return validate(endpoint, Objects.requireNonNull(endpoint, "endpoint").getHost());
+        }
+
+        private ValidatedEndpoint validate(URI endpoint, String approvedHost) {
             Objects.requireNonNull(endpoint, "endpoint");
             if (endpoint.isOpaque() || !endpoint.isAbsolute()
                     || !"https".equalsIgnoreCase(endpoint.getScheme()) || endpoint.getHost() == null
@@ -456,10 +469,12 @@ public final class WebhookDeliveryService {
                 throw new SecurityException("webhook endpoint must be an absolute HTTPS URI on port 443");
             }
             String host;
+            String boundHost;
             try {
                 host = normalizeHost(endpoint.getHost(), "endpoint host");
+                boundHost = normalizeHost(approvedHost, "approved host");
             } catch (IllegalArgumentException exception) {
-                throw new SecurityException("webhook endpoint host is not canonical", exception);
+                throw new SecurityException("webhook endpoint or approved host is not canonical", exception);
             }
             String authority = endpoint.getRawAuthority();
             if (authority == null || authority.contains("%") || authority.contains("\\")
@@ -469,6 +484,9 @@ public final class WebhookDeliveryService {
             }
             if (!approvedHosts.contains(host)) {
                 throw new SecurityException("webhook endpoint host is not allowlisted");
+            }
+            if (!host.equals(boundHost)) {
+                throw new SecurityException("webhook endpoint host does not match its approval");
             }
             InetAddress[] addresses;
             try {
@@ -579,7 +597,8 @@ public final class WebhookDeliveryService {
             throw new SecurityException("outbox returned a cross-tenant delivery");
         }
         try {
-            EndpointPolicy.ValidatedEndpoint endpoint = endpointPolicy.validate(delivery.endpoint());
+            EndpointPolicy.ValidatedEndpoint endpoint = endpointPolicy.validate(
+                    delivery.endpoint(), delivery.approvedHost());
             SigningKey key = keyRing.current(delivery.projectId(), startedAt);
             long timestamp = startedAt.getEpochSecond();
             byte[] payload = delivery.payload();

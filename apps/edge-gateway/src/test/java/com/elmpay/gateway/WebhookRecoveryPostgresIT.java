@@ -1,5 +1,6 @@
 package com.elmpay.gateway;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -38,6 +39,7 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Logger;
 import javax.sql.DataSource;
@@ -383,6 +385,61 @@ final class WebhookRecoveryPostgresIT {
                     .map(WebhookDeliveryRuntime.KeyDescriptor::keyId).toList());
         } else {
             assertThrows(IllegalArgumentException.class, () -> source.load(fixture.tenant(), NOW));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void outboundDeliveryChecksItsOwnEndpointApprovedHostBeforeDns(boolean matches) throws Exception {
+        Fixture fixture = fixture();
+        try (Connection connection = tenant(fixture); Statement sql = connection.createStatement()) {
+            sql.execute("""
+                    INSERT INTO webhook_endpoint
+                    VALUES (current_setting('app.tenant_id'), 'project_two', 'endpoint_two',
+                            'https://other.example.com/hook', 'other.example.com', 'ACTIVE', 2, now(), now())
+                    """);
+            try (var update = connection.prepareStatement("""
+                    UPDATE webhook_endpoint SET approved_host='EXAMPLE.COM', endpoint_uri=?
+                    WHERE endpoint_id='endpoint_one'
+                    """)) {
+                update.setString(1, matches ? "https://example.com/hook" : "https://other.example.com/hook");
+                assertEquals(1, update.executeUpdate());
+            }
+            insertActiveSigningKey(connection, "project_one", "key_one");
+            connection.commit();
+        }
+        var database = new RealDatabase(WORKER);
+        var source = new WebhookDeliveryRuntime.JdbcConfigurationSource(database);
+        var config = source.load(fixture.tenant(), NOW);
+        assertEquals(Set.of("EXAMPLE.COM", "other.example.com"), config.approvedHosts());
+        var worker = new DataSourceWebhookOutbox(database);
+        var dnsCalls = new AtomicInteger();
+        var sends = new AtomicInteger();
+        var endpoints = new WebhookDeliveryService.EndpointPolicy(config.approvedHosts(), host -> {
+            dnsCalls.incrementAndGet();
+            return new InetAddress[] {InetAddress.getByAddress(new byte[] {8, 8, 8, 8})};
+        });
+        WebhookDeliveryService.Outcome outcome;
+        try (var key = new WebhookDeliveryService.SigningKey("project_one", "key_one", new byte[32],
+                    NOW.minusSeconds(60), NOW.plusSeconds(60));
+                var ring = new WebhookDeliveryService.RotatingKeyRing(List.of(key))) {
+            var service = new WebhookDeliveryService(fixture.tenant(), worker, request -> {
+                sends.incrementAndGet();
+                return new WebhookDeliveryService.HttpResult(204, Map.of());
+            }, endpoints, ring, Duration.ofSeconds(10), Duration.ofSeconds(30),
+                    Duration.ofSeconds(5), Duration.ofMinutes(1), Clock.fixed(NOW, ZoneOffset.UTC));
+            outcome = service.deliverNext();
+        }
+        assertAll(
+                () -> assertEquals(matches ? WebhookDeliveryService.Outcome.DELIVERED
+                        : WebhookDeliveryService.Outcome.DEAD_LETTERED, outcome),
+                () -> assertEquals(matches ? 1 : 0, dnsCalls.get()),
+                () -> assertEquals(matches ? 1 : 0, sends.get()));
+        if (!matches) {
+            assertEquals("SECURITY_POLICY", query(fixture, """
+                    SELECT final_error_code FROM webhook_delivery_dead_letter
+                    WHERE event_id='event_one'
+                    """));
         }
     }
 

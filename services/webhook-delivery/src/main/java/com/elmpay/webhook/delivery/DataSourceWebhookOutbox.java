@@ -209,7 +209,8 @@ public final class DataSourceWebhookOutbox implements WebhookDeliveryService.Out
         }
         String select = """
                 SELECT o.delivery_id, o.project_id, o.endpoint_id, e.endpoint_uri,
-                       o.event_id, o.event_type, o.payload, o.attempt_count, e.max_attempts
+                       o.event_id, o.event_type, o.payload, o.attempt_count, e.max_attempts,
+                       e.approved_host
                 """ + DUE_DELIVERIES + """
                   AND o.attempt_count < e.max_attempts
                 ORDER BY o.next_attempt_at, o.delivery_id FOR UPDATE OF o SKIP LOCKED LIMIT 1
@@ -235,6 +236,7 @@ public final class DataSourceWebhookOutbox implements WebhookDeliveryService.Out
                     try {
                         int attemptCount = rows.getInt(8);
                         int maxAttempts = rows.getInt(9);
+                        String approvedHost = rows.getString(10);
                         String leaseOwner = UUID.randomUUID().toString();
                         long fencingToken;
                         try (PreparedStatement lease = connection.prepareStatement(
@@ -257,7 +259,7 @@ public final class DataSourceWebhookOutbox implements WebhookDeliveryService.Out
                                 new WebhookDeliveryService.Delivery(
                                         deliveryId, tenantId, projectId, endpointId, endpoint,
                                         eventId, eventType, payload, attemptCount, maxAttempts,
-                                        leaseOwner, fencingToken);
+                                        leaseOwner, fencingToken, approvedHost);
                         connection.commit();
                         return Optional.of(delivery);
                     } finally {
