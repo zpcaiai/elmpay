@@ -569,6 +569,47 @@ final class WebhookRecoveryPostgresIT {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void checksKeyWindowAtSigningAfterEndpointResolution(boolean hasOverlap) throws Exception {
+        Fixture fixture = fixture();
+        var outbox = new DataSourceWebhookOutbox(new RealDatabase(WORKER));
+        Instant startedAt = NOW.plusSeconds(2).truncatedTo(ChronoUnit.SECONDS);
+        Instant signingAt = startedAt.plusSeconds(5);
+        var time = new AtomicReference<>(startedAt);
+        InstantSource source = time::get;
+        var endpoints = new WebhookDeliveryService.EndpointPolicy(Set.of("example.com"), host -> {
+            time.set(signingAt);
+            return new InetAddress[] {InetAddress.getByAddress(new byte[] {8, 8, 8, 8})};
+        });
+        var sent = new AtomicReference<Map<String, String>>();
+        WebhookDeliveryService.Outcome outcome;
+        try (var expiring = new WebhookDeliveryService.SigningKey("project_one", "expiring",
+                    new byte[32], startedAt.minusSeconds(1), signingAt);
+                var overlap = new WebhookDeliveryService.SigningKey("project_one", "overlap",
+                    new byte[32], startedAt.minusSeconds(30), signingAt.plusSeconds(30));
+                var ring = new WebhookDeliveryService.RotatingKeyRing(
+                    hasOverlap ? List.of(expiring, overlap) : List.of(expiring))) {
+            var delivery = new WebhookDeliveryService(fixture.tenant(), outbox, request -> {
+                sent.set(request.headers());
+                return new WebhookDeliveryService.HttpResult(204, Map.of());
+            }, endpoints, ring, Duration.ofSeconds(10), Duration.ofSeconds(30),
+                    Duration.ofSeconds(5), Duration.ofMinutes(1), source.withZone(ZoneOffset.UTC));
+            outcome = delivery.deliverNext();
+        }
+
+        if (hasOverlap) {
+            assertEquals(WebhookDeliveryService.Outcome.DELIVERED, outcome);
+            assertEquals("overlap", sent.get().get("X-Elmpay-Key-Id"));
+            assertEquals(Long.toString(signingAt.getEpochSecond()), sent.get().get("X-Elmpay-Timestamp"));
+            assertEquals("DELIVERED:1:1", state(fixture));
+        } else {
+            assertEquals(WebhookDeliveryService.Outcome.DEAD_LETTERED, outcome);
+            assertNull(sent.get());
+            assertEquals("SECURITY_POLICY", query(fixture, "SELECT final_error_code FROM webhook_delivery_dead_letter"));
+        }
+    }
+
+    @ParameterizedTest
     @CsvSource({"0, false", "1, true", "120, true", "121, false"})
     void validatesSigningSecretLifetimeWhenResolverReturns(long lifetimeSeconds, boolean valid)
             throws Exception {

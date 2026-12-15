@@ -608,8 +608,9 @@ public final class WebhookDeliveryService {
         try {
             EndpointPolicy.ValidatedEndpoint endpoint = endpointPolicy.validate(
                     delivery.endpoint(), delivery.approvedHost());
-            SigningKey key = keyRing.current(delivery.projectId(), startedAt);
-            long timestamp = startedAt.getEpochSecond();
+            Instant signingAt = clock.instant();
+            SigningKey key = keyRing.current(delivery.projectId(), signingAt);
+            long timestamp = signingAt.getEpochSecond();
             byte[] payload = delivery.payload();
             HttpResult response;
             try {
