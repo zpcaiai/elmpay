@@ -22,6 +22,18 @@ public final class DataSourceWebhookOutbox implements WebhookDeliveryService.Out
               AND ((o.state IN ('PENDING','RETRY') AND o.next_attempt_at<=?)
                 OR (o.state='IN_FLIGHT' AND o.lease_until<=?))
             """;
+    private static final String RETIREMENT_HISTORY_INSERT = """
+            RETURNING o.delivery_id, o.tenant_id, o.project_id, o.endpoint_id,
+                      o.event_id, o.event_type, o.payload, o.attempt_count,
+                      o.last_status_code, o.last_error_code, o.updated_at, o.recovery_round
+            )
+            INSERT INTO webhook_delivery_dead_letter
+                (delivery_id, tenant_id, project_id, endpoint_id, event_id, event_type,
+                 payload, attempt_count, final_status_code, final_error_code, failed_at, recovery_round)
+            SELECT delivery_id, tenant_id, project_id, endpoint_id, event_id, event_type,
+                   payload, attempt_count, last_status_code, last_error_code, updated_at, recovery_round
+              FROM retired
+            """;
 
     private final DataSource dataSource;
 
@@ -229,7 +241,14 @@ public final class DataSourceWebhookOutbox implements WebhookDeliveryService.Out
                     long deliveryId = rows.getLong(1);
                     String projectId = rows.getString(2);
                     String endpointId = rows.getString(3);
-                    URI endpoint = URI.create(rows.getString(4));
+                    URI endpoint;
+                    try {
+                        endpoint = URI.create(rows.getString(4));
+                    } catch (IllegalArgumentException malformedUri) {
+                        retireMalformedEndpoint(connection, tenantId, deliveryId, now);
+                        connection.commit();
+                        return Optional.empty();
+                    }
                     String eventId = rows.getString(5);
                     String eventType = rows.getString(6);
                     byte[] payload = rows.getBytes(7);
@@ -294,21 +313,32 @@ public final class DataSourceWebhookOutbox implements WebhookDeliveryService.Out
                            lease_owner=NULL, lease_until=NULL
                       FROM exhausted x
                      WHERE o.tenant_id=x.tenant_id AND o.delivery_id=x.delivery_id
-                    RETURNING o.delivery_id, o.tenant_id, o.project_id, o.endpoint_id,
-                              o.event_id, o.event_type, o.payload, o.attempt_count,
-                              o.last_status_code, o.last_error_code, o.updated_at, o.recovery_round
-                )
-                INSERT INTO webhook_delivery_dead_letter
-                    (delivery_id, tenant_id, project_id, endpoint_id, event_id, event_type,
-                     payload, attempt_count, final_status_code, final_error_code, failed_at, recovery_round)
-                SELECT delivery_id, tenant_id, project_id, endpoint_id, event_id, event_type,
-                       payload, attempt_count, last_status_code, last_error_code, updated_at, recovery_round
-                  FROM retired
-                """;
+                """ + RETIREMENT_HISTORY_INSERT;
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             bindDueDeliveries(statement, tenantId, now);
             statement.setTimestamp(4, Timestamp.from(now));
             statement.executeUpdate();
+        }
+    }
+
+    private static void retireMalformedEndpoint(Connection connection, String tenantId,
+            long deliveryId, Instant now) throws SQLException {
+        // The claim query holds the outbox row lock until both writes commit.
+        String sql = """
+                WITH retired AS (
+                    UPDATE webhook_delivery_outbox o
+                       SET state='DEAD', attempt_count=o.attempt_count+1,
+                           last_status_code=0, last_error_code='ENDPOINT_URI_INVALID',
+                           updated_at=?, lease_owner=NULL, lease_until=NULL
+                     WHERE o.tenant_id=? AND o.delivery_id=?
+                """ + RETIREMENT_HISTORY_INSERT;
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setTimestamp(1, Timestamp.from(now));
+            statement.setString(2, tenantId);
+            statement.setLong(3, deliveryId);
+            if (statement.executeUpdate() != 1) {
+                throw new SQLException("unable to retire webhook delivery with malformed endpoint");
+            }
         }
     }
 

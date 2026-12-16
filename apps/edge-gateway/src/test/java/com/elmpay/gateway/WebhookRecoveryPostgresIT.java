@@ -157,6 +157,59 @@ final class WebhookRecoveryPostgresIT {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void retiresMalformedEndpointAndKeepsTheRestOfTheQueueClaimable(boolean historyFails)
+            throws Exception {
+        Fixture fixture = fixture();
+        try (Connection connection = tenant(fixture); Statement sql = connection.createStatement()) {
+            assertEquals(1, sql.executeUpdate("""
+                    UPDATE webhook_endpoint SET endpoint_uri='https://example.com/%zz'
+                    WHERE endpoint_id='endpoint_one'
+                    """));
+            sql.execute("""
+                    INSERT INTO webhook_endpoint
+                    VALUES (current_setting('app.tenant_id'), 'project_one', 'endpoint_two',
+                            'https://example.com/second', 'example.com', 'ACTIVE', 2, now(), now())
+                    """);
+            connection.commit();
+        }
+        var publisher = new DataSourceWebhookOutbox(new RealDatabase(FANOUT));
+        var worker = new DataSourceWebhookOutbox(new RealDatabase(WORKER));
+        assertTrue(publisher.enqueue(fixture.tenant(), "project_one", "endpoint_two", "event_two",
+                "payment.succeeded", "{}".getBytes(StandardCharsets.UTF_8), NOW.plusSeconds(1)));
+        Instant now = NOW.plusSeconds(2).truncatedTo(ChronoUnit.SECONDS);
+        Instant leaseUntil = now.plusSeconds(30);
+
+        if (historyFails) {
+            try (Connection owner = DriverManager.getConnection(url, "elmpay_p1_admin", "");
+                    Statement ddl = owner.createStatement()) {
+                ddl.execute("ALTER TABLE " + SCHEMA + ".webhook_delivery_dead_letter "
+                        + "ADD CONSTRAINT malformed_uri_history_probe CHECK (final_error_code <> 'ENDPOINT_URI_INVALID') NOT VALID");
+                try {
+                    var failure = assertThrows(IllegalStateException.class,
+                            () -> worker.claim(fixture.tenant(), now, leaseUntil));
+                    assertTrue(failure.getCause().getMessage().contains("malformed_uri_history_probe"));
+                    assertEquals("PENDING:1:0", state(fixture));
+                    assertEquals("0", query(fixture, "SELECT count(*) FROM webhook_delivery_dead_letter"));
+                } finally {
+                    ddl.execute("ALTER TABLE " + SCHEMA + ".webhook_delivery_dead_letter "
+                            + "DROP CONSTRAINT malformed_uri_history_probe");
+                }
+            }
+        }
+
+        assertTrue(worker.claim(fixture.tenant(), now, leaseUntil).isEmpty());
+        assertEquals("DEAD:1:1", state(fixture));
+        assertEquals("ENDPOINT_URI_INVALID:1", query(fixture, """
+                SELECT final_error_code || ':' || attempt_count FROM webhook_delivery_dead_letter
+                """));
+        try (var healthy = worker.claim(fixture.tenant(), now, leaseUntil).orElseThrow()) {
+            assertEquals("event_two", healthy.eventId());
+            assertEquals(URI.create("https://example.com/second"), healthy.endpoint());
+        }
+    }
+
     @Test
     void claimSkipsEventsFromThePreviousEndpointProject() throws Exception {
         Fixture fixture = fixture();
