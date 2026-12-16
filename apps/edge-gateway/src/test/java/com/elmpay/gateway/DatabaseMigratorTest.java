@@ -39,6 +39,11 @@ final class DatabaseMigratorTest {
         withMigrationDatabase((target, admin) -> assertAdminQueueUpgrade(target));
     }
 
+    @Test
+    void installsArchiveObserverWithoutGrantingNewAuthority() throws Exception {
+        withMigrationDatabase((target, admin) -> assertArchiveObserverUpgrade(target));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"empty", "valid account", "foreign project"})
     void validatesLegacyProviderBindingsAndRejectsWrongProject(String fixture) throws Exception {
@@ -358,6 +363,41 @@ final class DatabaseMigratorTest {
         assertTrue(cutoff > 0);
         for (String resource : resources.subList(0, cutoff)) {
             applyMigration(owner, resource);
+        }
+    }
+
+    private static void assertArchiveObserverUpgrade(String target) throws Exception {
+        String version = "db/migration/V106__tenant_partition_maintenance_hardening.sql";
+        String observation = """
+                SELECT public.elmpay_observe_archive_partition_detach(
+                  'tenant_archive_fact_202601', '20000000-0000-0000-0000-000000000001', repeat('a',64))::text
+                """;
+        try (Connection owner = DriverManager.getConnection(target, "elmpay_migrator", "");
+                Statement sql = owner.createStatement()) {
+            sql.execute("""
+                    CREATE TABLE public.elmpay_schema_history (
+                        version text PRIMARY KEY, checksum char(64) NOT NULL, installed_at timestamptz NOT NULL
+                    )
+                    """);
+            owner.setAutoCommit(false);
+            applyBefore(owner, version);
+            applyMigration(owner, version);
+            owner.commit();
+            owner.setAutoCommit(true);
+            assertEquals("31206a64562e87182ecf469f5699accca52d14246a88800b77c0e76518e40493",
+                    scalar(sql, "SELECT checksum FROM public.elmpay_schema_history WHERE version='" + version + "'"));
+            assertEquals("42501", assertThrows(SQLException.class, () -> scalar(sql, observation)).getSQLState());
+            assertEquals("false", scalar(sql, """
+                    SELECT has_function_privilege('elmpay_edge_gateway',
+                        'public.elmpay_observe_archive_partition_detach(text,uuid,text)', 'EXECUTE')::text
+                    """));
+            try (Connection detacher = DriverManager.getConnection(target, "elmpay_partition_detacher", "");
+                    Statement authorized = detacher.createStatement()) {
+                assertEquals("false", scalar(authorized, observation));
+                assertEquals("42501", assertThrows(SQLException.class,
+                        () -> scalar(authorized, observation.replace("repeat('a',64)", "'invalid'")))
+                        .getSQLState());
+            }
         }
     }
 

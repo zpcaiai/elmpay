@@ -103,6 +103,11 @@ public final class DatabaseMigrator {
             "public.provider_call_circuit", "public.provider_call_outcome", "public.merchant_onboarding");
     private static final String PROVIDER_VALIDATION_POLICY = "elmpay_v105_binding_validation";
     private static final String EMPTY_TENANT_UUID = "00000000-0000-0000-0000-000000000000";
+    private static final String ARCHIVE_MAINTENANCE = "db/migration/V106__tenant_partition_maintenance_hardening.sql";
+    private static final String LEGACY_ARCHIVE_MAINTENANCE_SHA =
+            "31206a64562e87182ecf469f5699accca52d14246a88800b77c0e76518e40493";
+    private static final String LEGACY_ARCHIVE_OBSERVATION_SHA =
+            "370e0b7afde0cbbb5a2a2fa5eb65ed7fe206d56f4c46fd98d1cf61fc4fc3d21e";
     private static final List<String> MIGRATIONS = List.of(
             "db/migration/V032__payment_runtime.sql",
             "db/migration/V032_1__payment_intent_empty_tenant_rls.sql",
@@ -150,7 +155,7 @@ public final class DatabaseMigrator {
             "db/migration/V104__reconciliation_scheduler_hardening.sql",
             "db/migration/V100__provider_call_circuit.sql",
             PROVIDER_BINDING,
-            "db/migration/V106__tenant_partition_maintenance_hardening.sql",
+            ARCHIVE_MAINTENANCE,
             "db/migration/V107__runtime_role_acl_manifest.sql",
             "db/migration/V108__webhook_recovery_rounds.sql",
             "db/migration/V109__billing_usage_watermarks.sql",
@@ -267,6 +272,10 @@ public final class DatabaseMigrator {
         if (freshAdminQueue && !LEGACY_ADMIN_QUEUE_SHA.equals(checksum)) {
             throw new IllegalStateException("historical admin queue migration has changed");
         }
+        boolean freshArchiveMaintenance = ARCHIVE_MAINTENANCE.equals(resource);
+        if (freshArchiveMaintenance && !LEGACY_ARCHIVE_MAINTENANCE_SHA.equals(checksum)) {
+            throw new IllegalStateException("historical archive maintenance migration has changed");
+        }
         List<String> commands = SqlScripts.split(script);
         TenantBackfill tenantBackfill = switch (resource) {
             case EVENT_REVISION -> discoverBackfillTenants(connection, resource, checksum,
@@ -300,6 +309,10 @@ public final class DatabaseMigrator {
                     // The exact historical catalog blocks used a reserved keyword as an alias.
                     statement.execute(sql.replace("pg_constraint constraint", "pg_constraint AS catalog_constraint")
                             .replace("constraint.", "catalog_constraint."));
+                } else if (freshArchiveMaintenance && LEGACY_ARCHIVE_OBSERVATION_SHA.equals(sha256(sql))) {
+                    statement.execute(sql.replace("tenant_archive_detach_authorization authorization",
+                                    "tenant_archive_detach_authorization AS detach_authority")
+                            .replace("authorization.", "detach_authority."));
                 } else {
                     statement.execute(freshEventDelivery && LEGACY_OUTBOX_BACKFILL_SHA.equals(sha256(sql))
                             ? SCOPED_OUTBOX_BACKFILL : sql);
