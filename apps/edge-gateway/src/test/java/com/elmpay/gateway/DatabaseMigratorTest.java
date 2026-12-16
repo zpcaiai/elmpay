@@ -25,6 +25,21 @@ import org.junit.jupiter.params.provider.ValueSource;
 final class DatabaseMigratorTest {
     @Test
     void verifiesRestrictedMigrationHistoryAsGateway() throws Exception {
+        withMigrationDatabase(DatabaseMigratorTest::assertHistoryTableGuard);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void backfillsOutboxDeliveryUnderForcedRls(boolean populated) throws Exception {
+        withMigrationDatabase((target, admin) -> assertOutboxBackfill(target, populated));
+    }
+
+    @FunctionalInterface
+    private interface MigrationDatabaseCase {
+        void run(String target, String admin) throws Exception;
+    }
+
+    private static void withMigrationDatabase(MigrationDatabaseCase testCase) throws Exception {
         String url = LoopbackPostgresTestCluster.jdbcUrl();
         assertTrue(url.matches("jdbc:postgresql://127\\.0\\.0\\.1:[0-9]+/elmpay_p1_[a-z0-9_]+"));
         String admin = LoopbackPostgresTestCluster.adminUser();
@@ -40,7 +55,7 @@ final class DatabaseMigratorTest {
                 try {
                     provision.execute("CREATE DATABASE " + database + " OWNER elmpay_migrator");
                     try {
-                        assertHistoryTableGuard(target, admin);
+                        testCase.run(target, admin);
                     } finally {
                         provision.execute("DROP DATABASE " + database);
                     }
@@ -50,6 +65,91 @@ final class DatabaseMigratorTest {
             } finally {
                 provision.execute("DROP ROLE elmpay_migrator");
             }
+        }
+    }
+
+    private static void assertOutboxBackfill(String target, boolean populated) throws Exception {
+        String base = "db/migration/V032__payment_runtime.sql";
+        String delivery = "db/migration/V012__event_delivery_runtime.sql";
+        String tenantA = "10000000-0000-0000-0000-000000000001";
+        String tenantB = "10000000-0000-0000-0000-000000000002";
+        try (Connection owner = DriverManager.getConnection(target, "elmpay_migrator", "");
+                Statement sql = owner.createStatement()) {
+            sql.execute("""
+                    CREATE TABLE public.elmpay_schema_history (
+                        version text PRIMARY KEY, checksum char(64) NOT NULL, installed_at timestamptz NOT NULL
+                    )
+                    """);
+            owner.setAutoCommit(false);
+            applyMigration(owner, base);
+            if (populated) {
+                for (String tenant : List.of(tenantA, tenantB)) {
+                    sql.execute("SET LOCAL app.tenant_id = '" + tenant + "'");
+                    sql.execute("""
+                            INSERT INTO public.outbox_event
+                            (id, tenant_id, project_id, aggregate_type, aggregate_id, event_type,
+                             event_version, payload, correlation_id, created_at)
+                            VALUES (gen_random_uuid(), '%s', gen_random_uuid(), 'payment', gen_random_uuid(),
+                                    'payment.created', 1, '{}'::jsonb, 'correlation', clock_timestamp())
+                            """.formatted(tenant));
+                }
+            }
+            owner.commit();
+            if (populated) {
+                sql.execute("SET app.tenant_id = '" + tenantA + "'");
+            }
+            applyMigration(owner, delivery);
+            owner.rollback();
+            assertEquals("0", scalar(sql, """
+                    SELECT count(*) FROM information_schema.columns WHERE table_schema='public'
+                      AND table_name='outbox_event' AND column_name='next_attempt_at'
+                    """));
+            assertEquals("0", scalar(sql, "SELECT count(*) FROM public.elmpay_schema_history WHERE version='"
+                    + delivery + "'"));
+            if (populated) {
+                sql.execute("SET app.tenant_id = '" + tenantA + "'");
+            }
+            applyMigration(owner, delivery);
+            owner.commit();
+            assertEquals(populated ? tenantA : "unset", scalar(sql, """
+                    SELECT coalesce(nullif(current_setting('app.tenant_id', true), ''), 'unset')
+                    """));
+            assertEquals("true", scalar(sql, """
+                    SELECT relforcerowsecurity::text FROM pg_class WHERE oid='public.outbox_event'::regclass
+                    """));
+            assertEquals("1", scalar(sql, """
+                    SELECT count(*) FROM pg_policies WHERE schemaname='public' AND tablename='outbox_event'
+                    """));
+            for (String tenant : List.of(tenantA, tenantB)) {
+                sql.execute("SET LOCAL app.tenant_id = '" + tenant + "'");
+                assertEquals(populated ? "1:1" : "0:0", scalar(sql, """
+                        SELECT count(*) || ':' || count(*) FILTER (
+                            WHERE next_attempt_at = created_at AND tenant_id = current_setting('app.tenant_id')::uuid)
+                          FROM public.outbox_event
+                        """));
+            }
+            assertEquals("969f875928ce61e7ee45c9e580091b305b00e9085a2ae0b746b6a34469209e9e",
+                    scalar(sql, "SELECT checksum FROM public.elmpay_schema_history WHERE version='" + delivery + "'"));
+            owner.commit();
+            String installed = scalar(sql, "SELECT installed_at::text FROM public.elmpay_schema_history WHERE version='"
+                    + delivery + "'");
+            applyMigration(owner, delivery);
+            assertEquals(installed, scalar(sql,
+                    "SELECT installed_at::text FROM public.elmpay_schema_history WHERE version='" + delivery + "'"));
+            assertEquals("1", scalar(sql, """
+                    SELECT count(*) FROM pg_policies WHERE schemaname='public' AND tablename='outbox_event'
+                    """));
+            owner.commit();
+        }
+    }
+
+    private static void applyMigration(Connection connection, String resource) throws Exception {
+        var apply = DatabaseMigrator.class.getDeclaredMethod("apply", Connection.class, String.class);
+        apply.setAccessible(true);
+        try {
+            apply.invoke(null, connection, resource);
+        } catch (InvocationTargetException failure) {
+            throw (Exception) failure.getCause();
         }
     }
 

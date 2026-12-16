@@ -20,6 +20,35 @@ public final class DatabaseMigrator {
     static final String MIGRATION_ROLE = "elmpay_migrator";
     private static final int ADVISORY_NAMESPACE = 1_163_158_352;
     private static final int ADVISORY_KEY = 1;
+    private static final String EVENT_DELIVERY = "db/migration/V012__event_delivery_runtime.sql";
+    private static final String LEGACY_EVENT_DELIVERY_SHA =
+            "969f875928ce61e7ee45c9e580091b305b00e9085a2ae0b746b6a34469209e9e";
+    private static final String LEGACY_OUTBOX_BACKFILL_SHA =
+            "bcd8b16535d14e3d0d563c168208c7e5a86fb3cf812ef115bfda9f98b4fcf214";
+    private static final String SCOPED_OUTBOX_BACKFILL = """
+            DO $elmpay$
+            DECLARE
+                previous_tenant text := current_setting('app.tenant_id', true);
+                target_tenant uuid;
+            BEGIN
+                -- Keep the legacy UUID-casting policy valid during tenant discovery.
+                PERFORM set_config('app.tenant_id', '00000000-0000-0000-0000-000000000000', true);
+                CREATE POLICY elmpay_v012_backfill_discovery ON public.outbox_event
+                    FOR SELECT TO CURRENT_USER USING (next_attempt_at IS NULL);
+                FOR target_tenant IN
+                    SELECT DISTINCT tenant_id FROM public.outbox_event WHERE next_attempt_at IS NULL
+                LOOP
+                    -- The existing FORCE RLS policy still authorizes each UPDATE.
+                    PERFORM set_config('app.tenant_id', target_tenant::text, true);
+                    UPDATE public.outbox_event
+                       SET next_attempt_at = created_at
+                     WHERE tenant_id = target_tenant AND next_attempt_at IS NULL;
+                END LOOP;
+                DROP POLICY elmpay_v012_backfill_discovery ON public.outbox_event;
+                PERFORM set_config('app.tenant_id', coalesce(previous_tenant, ''), true);
+            END;
+            $elmpay$
+            """;
     private static final String WEBHOOK_INBOX = "db/migration/V037__provider_webhook_inbox.sql";
     private static final String WEBHOOK_LOOKUP_RLS =
             "db/migration/V037_5__provider_webhook_endpoint_lookup_rls.sql";
@@ -29,7 +58,7 @@ public final class DatabaseMigrator {
             "6a1bc474944afa79bfe3ddf3166ada0c7d29bade52abc9230fb764a5fad192d9";
     private static final List<String> MIGRATIONS = List.of(
             "db/migration/V032__payment_runtime.sql",
-            "db/migration/V012__event_delivery_runtime.sql",
+            EVENT_DELIVERY,
             "db/migration/V012_1__event_envelope_revision.sql",
             "db/migration/V013__tenant_partition_archive.sql",
             "db/migration/V023__audit_timestamp_anchor.sql",
@@ -174,6 +203,10 @@ public final class DatabaseMigrator {
         if (freshWebhookInbox && !LEGACY_WEBHOOK_INBOX_SHA.equals(checksum)) {
             throw new IllegalStateException("historical webhook inbox migration has changed");
         }
+        boolean freshEventDelivery = EVENT_DELIVERY.equals(resource);
+        if (freshEventDelivery && !LEGACY_EVENT_DELIVERY_SHA.equals(checksum)) {
+            throw new IllegalStateException("historical event delivery migration has changed");
+        }
         for (String sql : SqlScripts.split(script)) {
             if (freshWebhookInbox && LEGACY_WEBHOOK_LOOKUP_DDL_SHA.equals(sha256(sql))) {
                 // Install the scoped replacement before the historical privilege statements.
@@ -182,7 +215,8 @@ public final class DatabaseMigrator {
                 continue;
             }
             try (Statement statement = connection.createStatement()) {
-                statement.execute(sql);
+                statement.execute(freshEventDelivery && LEGACY_OUTBOX_BACKFILL_SHA.equals(sha256(sql))
+                        ? SCOPED_OUTBOX_BACKFILL : sql);
             }
         }
         try (PreparedStatement statement = connection.prepareStatement("""
