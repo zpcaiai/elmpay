@@ -29,8 +29,9 @@ public final class GatewayHealthHandler implements HttpHandler {
             } else if ("/health/live".equals(path)) {
                 respond(exchange, 200, Map.of("status", "live", "mode", runtime.mode()));
             } else if ("/health/ready".equals(path)) {
-                respond(exchange, runtime.ready() ? 200 : 503,
-                        Map.of("status", runtime.ready() ? "ready" : "not_ready",
+                boolean ready = runtime.ready();
+                respond(exchange, ready ? 200 : 503,
+                        Map.of("status", ready ? "ready" : "not_ready",
                                 "mode", runtime.mode()));
             } else {
                 respond(exchange, 404, Map.of("status", "not_found"));
