@@ -27,17 +27,20 @@ final class VaultTransitSigning {
     private static final Pattern VERSION = Pattern.compile("[1-9][0-9]{0,9}");
 
     enum Algorithm {
-        EXPORT("ed25519", "sign", "signature", 64);
+        EXPORT("ed25519", "sign", "signature", "", 64),
+        PAYMENT_LINK("hmac", "hmac", "hmac", "/sha2-256", 32);
 
         final String type;
         final String operation;
         final String field;
+        final String suffix;
         final int size;
 
-        Algorithm(String type, String operation, String field, int size) {
+        Algorithm(String type, String operation, String field, String suffix, int size) {
             this.type = type;
             this.operation = operation;
             this.field = field;
+            this.suffix = suffix;
             this.size = size;
         }
     }
@@ -77,6 +80,20 @@ final class VaultTransitSigning {
 
     Signature sign(byte[] payload) {
         return signVersion(keyVersions().latest(), payload);
+    }
+
+    String activeKeyVersion() {
+        return versionPrefix + keyVersions().latest();
+    }
+
+    Signature signWithVersion(String keyVersion, byte[] payload) {
+        int version = versionNumber(keyVersion);
+        KeyVersions versions = keyVersions();
+        if (version < versions.minSign() || version < versions.minVerify()
+                || version > versions.latest()) {
+            throw new IllegalStateException("requested Vault Transit signing key version is unavailable");
+        }
+        return signVersion(version, payload);
     }
 
     boolean verify(String keyVersion, byte[] payload, String value) {
@@ -145,8 +162,9 @@ final class VaultTransitSigning {
         if (!token.matches("[A-Za-z0-9._-]+")) {
             throw new IllegalStateException("Vault Transit token has an invalid format");
         }
+        String suffix = body == null ? "" : algorithm.suffix;
         HttpRequest.Builder request = HttpRequest.newBuilder(origin.resolve(
-                "/v1/transit/" + operation + "/" + keyName))
+                "/v1/transit/" + operation + "/" + keyName + suffix))
                 .timeout(REQUEST_TIMEOUT)
                 .header("Accept", "application/json")
                 .header("X-Vault-Token", token);
