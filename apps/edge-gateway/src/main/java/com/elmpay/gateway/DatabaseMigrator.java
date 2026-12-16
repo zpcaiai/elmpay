@@ -260,16 +260,18 @@ public final class DatabaseMigrator {
                                    AND data_type = 'timestamp with time zone'
                                    AND is_nullable = 'NO')),
                        EXISTS (
-                         SELECT 1 FROM pg_constraint constraint
-                          WHERE constraint.conrelid = c.oid AND constraint.contype = 'p'
-                            AND constraint.conkey = ARRAY[
+                         SELECT 1 FROM pg_constraint pk
+                          WHERE pk.conrelid = c.oid AND pk.contype = 'p'
+                            AND pk.conkey = ARRAY[
                               (SELECT attnum FROM pg_attribute
                                 WHERE attrelid = c.oid AND attname = 'version')]
                        ),
-                       NOT has_table_privilege('PUBLIC', c.oid, 'SELECT')
-                         AND NOT has_table_privilege('PUBLIC', c.oid, 'INSERT')
-                         AND NOT has_table_privilege('PUBLIC', c.oid, 'UPDATE')
-                         AND NOT has_table_privilege('PUBLIC', c.oid, 'DELETE'),
+                       NOT EXISTS (
+                         SELECT 1
+                           FROM aclexplode(COALESCE(c.relacl, acldefault('r', c.relowner))) acl
+                          WHERE acl.grantee = 0
+                            AND acl.privilege_type IN ('SELECT', 'INSERT', 'UPDATE', 'DELETE')
+                       ),
                        has_table_privilege('elmpay_edge_gateway', c.oid, 'SELECT')
                          OR ?
                   FROM pg_class c

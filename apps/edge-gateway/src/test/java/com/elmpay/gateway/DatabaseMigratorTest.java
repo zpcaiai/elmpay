@@ -23,6 +23,72 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 final class DatabaseMigratorTest {
+    @Test
+    void verifiesRestrictedMigrationHistoryAsGateway() throws Exception {
+        String url = LoopbackPostgresTestCluster.jdbcUrl();
+        assertTrue(url.matches("jdbc:postgresql://127\\.0\\.0\\.1:[0-9]+/elmpay_p1_[a-z0-9_]+"));
+        String admin = LoopbackPostgresTestCluster.adminUser();
+        String database = "p1_migration_" + UUID.randomUUID().toString().replace("-", "");
+        String target = url.substring(0, url.lastIndexOf('/') + 1) + database;
+        try (Connection cluster = DriverManager.getConnection(url, admin, "");
+                Statement provision = cluster.createStatement()) {
+            provision.setQueryTimeout(30);
+            provision.execute("SELECT pg_advisory_lock(1163158352, 22)");
+            provision.execute("CREATE ROLE elmpay_migrator LOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS");
+            try {
+                provision.execute("CREATE ROLE elmpay_edge_gateway LOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS");
+                try {
+                    provision.execute("CREATE DATABASE " + database + " OWNER elmpay_migrator");
+                    try {
+                        assertHistoryTableGuard(target, admin);
+                    } finally {
+                        provision.execute("DROP DATABASE " + database);
+                    }
+                } finally {
+                    provision.execute("DROP ROLE elmpay_edge_gateway");
+                }
+            } finally {
+                provision.execute("DROP ROLE elmpay_migrator");
+            }
+        }
+    }
+
+    private static void assertHistoryTableGuard(String target, String admin) throws Exception {
+        var guard = DatabaseMigrator.class.getDeclaredMethod("requireHistoryTable", Connection.class, boolean.class);
+        guard.setAccessible(true);
+        try (Connection setup = DriverManager.getConnection(target, admin, "");
+                Statement ddl = setup.createStatement();
+                Connection owner = DriverManager.getConnection(target, "elmpay_migrator", "");
+                Connection gateway = DriverManager.getConnection(target, "elmpay_edge_gateway", "");
+                Statement sql = gateway.createStatement()) {
+            ddl.execute("""
+                    CREATE TABLE public.elmpay_schema_history (
+                        version text PRIMARY KEY, checksum char(64) NOT NULL, installed_at timestamptz NOT NULL
+                    )
+                    """);
+            ddl.execute("ALTER TABLE public.elmpay_schema_history OWNER TO elmpay_migrator");
+            guard.invoke(null, owner, true);
+            ddl.execute("GRANT SELECT ON public.elmpay_schema_history TO elmpay_edge_gateway");
+            guard.invoke(null, gateway, false);
+            assertEquals("0", scalar(sql, "SELECT count(*) FROM public.elmpay_schema_history"));
+            assertEquals("42501", assertThrows(SQLException.class, () ->
+                    sql.executeUpdate("DELETE FROM public.elmpay_schema_history WHERE false")).getSQLState());
+            for (String privilege : List.of("SELECT", "INSERT", "UPDATE", "DELETE")) {
+                ddl.execute("GRANT " + privilege + " ON public.elmpay_schema_history TO PUBLIC");
+                InvocationTargetException denied = assertThrows(InvocationTargetException.class,
+                        () -> guard.invoke(null, gateway, false));
+                assertEquals("database schema history table is synthetic or over-privileged",
+                        denied.getCause().getMessage());
+                ddl.execute("REVOKE " + privilege + " ON public.elmpay_schema_history FROM PUBLIC");
+            }
+            ddl.execute("ALTER TABLE public.elmpay_schema_history DROP CONSTRAINT elmpay_schema_history_pkey");
+            ddl.execute("ALTER TABLE public.elmpay_schema_history ADD PRIMARY KEY (checksum)");
+            assertEquals("database schema history table is synthetic or over-privileged",
+                    assertThrows(InvocationTargetException.class,
+                            () -> guard.invoke(null, gateway, false)).getCause().getMessage());
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void endpointResolverUsesForcedRlsOnFreshAndExistingDatabases(boolean existing) throws Exception {
