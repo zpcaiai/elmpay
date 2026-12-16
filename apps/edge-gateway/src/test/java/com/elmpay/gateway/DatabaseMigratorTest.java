@@ -34,6 +34,12 @@ final class DatabaseMigratorTest {
         withMigrationDatabase((target, admin) -> assertOutboxBackfill(target, populated));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void backfillsEventRevisionAndInboxWithTenantBoundSources(boolean populated) throws Exception {
+        withMigrationDatabase((target, admin) -> assertRevisionBackfill(target, populated));
+    }
+
     @FunctionalInterface
     private interface MigrationDatabaseCase {
         void run(String target, String admin) throws Exception;
@@ -151,6 +157,91 @@ final class DatabaseMigratorTest {
         } catch (InvocationTargetException failure) {
             throw (Exception) failure.getCause();
         }
+    }
+
+    private static void assertRevisionBackfill(String target, boolean populated) throws Exception {
+        String tenantA = "10000000-0000-0000-0000-000000000001";
+        String tenantB = "10000000-0000-0000-0000-000000000002";
+        String first = "20000000-0000-0000-0000-000000000001";
+        String second = "20000000-0000-0000-0000-000000000002";
+        String third = "20000000-0000-0000-0000-000000000003";
+        String revision = "db/migration/V012_1__event_envelope_revision.sql";
+        try (Connection owner = DriverManager.getConnection(target, "elmpay_migrator", "");
+                Statement sql = owner.createStatement()) {
+            sql.execute("""
+                    CREATE TABLE public.elmpay_schema_history (
+                        version text PRIMARY KEY, checksum char(64) NOT NULL, installed_at timestamptz NOT NULL
+                    )
+                    """);
+            owner.setAutoCommit(false);
+            applyMigration(owner, "db/migration/V032__payment_runtime.sql");
+            applyMigration(owner, "db/migration/V012__event_delivery_runtime.sql");
+            if (populated) {
+                sql.execute("SET LOCAL app.tenant_id = '" + tenantA + "'");
+                insertLegacyEvent(sql, tenantA, first);
+                insertLegacyEvent(sql, tenantA, second);
+                insertLegacyInbox(sql, tenantA, second);
+                sql.execute("SET LOCAL app.tenant_id = '" + tenantB + "'");
+                insertLegacyEvent(sql, tenantB, third);
+                insertLegacyInbox(sql, tenantB, third);
+                insertLegacyInbox(sql, tenantB, second);
+            }
+            owner.commit();
+            applyMigration(owner, revision);
+            assertEquals("unset", scalar(sql, """
+                    SELECT coalesce(nullif(current_setting('app.tenant_id', true), ''), 'unset')
+                    """));
+            assertEquals("3", scalar(sql, """
+                    SELECT count(*) FROM pg_policies WHERE schemaname='public'
+                      AND tablename IN ('outbox_event', 'consumer_event_inbox', 'event_aggregate_revision')
+                    """));
+            assertEquals("3", scalar(sql, """
+                    SELECT count(*) FROM pg_class WHERE relforcerowsecurity AND oid IN (
+                        'public.outbox_event'::regclass, 'public.consumer_event_inbox'::regclass,
+                        'public.event_aggregate_revision'::regclass)
+                    """));
+            for (String tenant : List.of(tenantA, tenantB)) {
+                sql.execute("SET LOCAL app.tenant_id = '" + tenant + "'");
+                boolean firstTenant = tenant.equals(tenantA);
+                assertEquals(populated ? (firstTenant ? "1,2" : "1") : "empty", scalar(sql, """
+                        SELECT coalesce(string_agg(aggregate_revision::text, ',' ORDER BY sequence_no), 'empty')
+                        FROM public.outbox_event
+                        """));
+                assertEquals(populated ? (firstTenant ? "2" : "1") : "empty", scalar(sql, """
+                        SELECT coalesce(max(current_revision)::text, 'empty') FROM public.event_aggregate_revision
+                        """));
+                assertEquals(populated ? (firstTenant ? "payment.created:2" : "legacy.unknown:1,payment.created:1")
+                        : "empty", scalar(sql, """
+                        SELECT coalesce(string_agg(event_name || ':' || aggregate_revision,
+                                                  ',' ORDER BY event_name), 'empty')
+                        FROM public.consumer_event_inbox
+                        """));
+            }
+            assertEquals("804e6063891910b48daf9211ade8231345a846ffe58a25aacbb29e10469fd683",
+                    scalar(sql, "SELECT checksum FROM public.elmpay_schema_history WHERE version='" + revision + "'"));
+            owner.commit();
+        }
+    }
+
+    private static void insertLegacyEvent(Statement sql, String tenant, String event) throws SQLException {
+        sql.execute("""
+                INSERT INTO public.outbox_event
+                (id, tenant_id, project_id, aggregate_type, aggregate_id, event_type,
+                 event_version, payload, correlation_id, created_at)
+                VALUES ('%s', '%s', '30000000-0000-0000-0000-000000000001', 'payment',
+                        '40000000-0000-0000-0000-000000000001', 'payment.created',
+                        1, '{}'::jsonb, 'correlation', clock_timestamp())
+                """.formatted(event, tenant));
+    }
+
+    private static void insertLegacyInbox(Statement sql, String tenant, String event) throws SQLException {
+        sql.execute("""
+                INSERT INTO public.consumer_event_inbox
+                (tenant_id, consumer_name, source_event_id, project_id, payload_sha256, state,
+                 fencing_token, delivery_attempts, next_attempt_at, received_at, processed_at)
+                VALUES ('%s', 'ledger', '%s', '30000000-0000-0000-0000-000000000001',
+                        repeat('a', 64), 'processed', 1, 1, now(), now(), now())
+                """.formatted(tenant, event));
     }
 
     private static void assertHistoryTableGuard(String target, String admin) throws Exception {

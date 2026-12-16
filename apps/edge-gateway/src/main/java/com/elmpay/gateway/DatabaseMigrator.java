@@ -10,9 +10,11 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import javax.sql.DataSource;
 
 /** Checksum-bound, transactional schema migration runner. */
@@ -25,6 +27,16 @@ public final class DatabaseMigrator {
             "969f875928ce61e7ee45c9e580091b305b00e9085a2ae0b746b6a34469209e9e";
     private static final String LEGACY_OUTBOX_BACKFILL_SHA =
             "bcd8b16535d14e3d0d563c168208c7e5a86fb3cf812ef115bfda9f98b4fcf214";
+    private static final String EVENT_REVISION = "db/migration/V012_1__event_envelope_revision.sql";
+    private static final String LEGACY_EVENT_REVISION_SHA =
+            "804e6063891910b48daf9211ade8231345a846ffe58a25aacbb29e10469fd683";
+    // Rank events, fill envelope fields, seed revisions, enrich inbox, then mark legacy inbox rows.
+    private static final Set<String> EVENT_REVISION_BACKFILL_COMMANDS = Set.of(
+            "c434ad5ee6f5754e13b2d2b01e4bb5ccf37326db9b70aaf36f1b512f2d33c5bc",
+            "b51adb7bed2448828cdcd4a63aa588bac1bfe138b4697807d0862e822400564a",
+            "1d61e877afa4b19c8f4ccea4ebd3a587da47a00275841e62ca42c7d01bc486fb",
+            "6266e578dfd6bc50779521ae61b2a531fbe61ff170a4c2f4d218ce52a0fc48e5",
+            "f1ec27259a2bb6388c0152919ed2556511a6500ee2abe80c010bcd3ec4831c16");
     private static final String SCOPED_OUTBOX_BACKFILL = """
             DO $elmpay$
             DECLARE
@@ -59,7 +71,7 @@ public final class DatabaseMigrator {
     private static final List<String> MIGRATIONS = List.of(
             "db/migration/V032__payment_runtime.sql",
             EVENT_DELIVERY,
-            "db/migration/V012_1__event_envelope_revision.sql",
+            EVENT_REVISION,
             "db/migration/V013__tenant_partition_archive.sql",
             "db/migration/V023__audit_timestamp_anchor.sql",
             "db/migration/V024__tenant_project_registry.sql",
@@ -207,7 +219,10 @@ public final class DatabaseMigrator {
         if (freshEventDelivery && !LEGACY_EVENT_DELIVERY_SHA.equals(checksum)) {
             throw new IllegalStateException("historical event delivery migration has changed");
         }
-        for (String sql : SqlScripts.split(script)) {
+        List<String> commands = SqlScripts.split(script);
+        EventRevisionBackfill eventRevision = EVENT_REVISION.equals(resource)
+                ? discoverEventRevisionTenants(connection, checksum, commands) : null;
+        for (String sql : commands) {
             if (freshWebhookInbox && LEGACY_WEBHOOK_LOOKUP_DDL_SHA.equals(sha256(sql))) {
                 // Install the scoped replacement before the historical privilege statements.
                 // Both migration receipts commit in the same transaction.
@@ -215,9 +230,19 @@ public final class DatabaseMigrator {
                 continue;
             }
             try (Statement statement = connection.createStatement()) {
-                statement.execute(freshEventDelivery && LEGACY_OUTBOX_BACKFILL_SHA.equals(sha256(sql))
-                        ? SCOPED_OUTBOX_BACKFILL : sql);
+                if (eventRevision != null && EVENT_REVISION_BACKFILL_COMMANDS.contains(sha256(sql))) {
+                    for (String tenant : eventRevision.tenants()) {
+                        setMigrationTenant(connection, tenant);
+                        statement.execute(sql);
+                    }
+                } else {
+                    statement.execute(freshEventDelivery && LEGACY_OUTBOX_BACKFILL_SHA.equals(sha256(sql))
+                            ? SCOPED_OUTBOX_BACKFILL : sql);
+                }
             }
+        }
+        if (eventRevision != null) {
+            setMigrationTenant(connection, eventRevision.previousTenant());
         }
         try (PreparedStatement statement = connection.prepareStatement("""
                 INSERT INTO public.elmpay_schema_history(version, checksum, installed_at)
@@ -226,6 +251,55 @@ public final class DatabaseMigrator {
             statement.setString(1, resource);
             statement.setString(2, checksum);
             statement.executeUpdate();
+        }
+    }
+
+    private record EventRevisionBackfill(String previousTenant, List<String> tenants) { }
+
+    private static EventRevisionBackfill discoverEventRevisionTenants(Connection connection, String checksum,
+            List<String> commands) throws SQLException {
+        if (!LEGACY_EVENT_REVISION_SHA.equals(checksum) || commands.stream().map(DatabaseMigrator::sha256)
+                .filter(EVENT_REVISION_BACKFILL_COMMANDS::contains).distinct().count()
+                != EVENT_REVISION_BACKFILL_COMMANDS.size()) {
+            throw new IllegalStateException("historical event revision migration has changed");
+        }
+        try (Statement sql = connection.createStatement()) {
+            // Match the DDL lock order and keep the source tenant set stable through commit.
+            sql.execute("LOCK TABLE public.outbox_event, public.consumer_event_inbox IN ACCESS EXCLUSIVE MODE");
+            String previous;
+            try (ResultSet result = sql.executeQuery("SELECT current_setting('app.tenant_id', true)")) {
+                result.next();
+                previous = Objects.toString(result.getString(1), "");
+            }
+            setMigrationTenant(connection, "00000000-0000-0000-0000-000000000000");
+            sql.execute("""
+                    CREATE POLICY elmpay_v0121_discover ON public.outbox_event
+                      FOR SELECT TO CURRENT_USER USING (tenant_id IS NOT NULL)
+                    """);
+            sql.execute("""
+                    CREATE POLICY elmpay_v0121_discover ON public.consumer_event_inbox
+                      FOR SELECT TO CURRENT_USER USING (tenant_id IS NOT NULL)
+                    """);
+            var tenants = new ArrayList<String>();
+            try (ResultSet result = sql.executeQuery("""
+                    SELECT tenant_id FROM public.outbox_event
+                    UNION SELECT tenant_id FROM public.consumer_event_inbox
+                    ORDER BY tenant_id
+                    """)) {
+                while (result.next()) {
+                    tenants.add(result.getString(1));
+                }
+            }
+            sql.execute("DROP POLICY elmpay_v0121_discover ON public.consumer_event_inbox");
+            sql.execute("DROP POLICY elmpay_v0121_discover ON public.outbox_event");
+            return new EventRevisionBackfill(previous, tenants);
+        }
+    }
+
+    private static void setMigrationTenant(Connection connection, String tenant) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("SELECT set_config('app.tenant_id', ?, true)")) {
+            statement.setString(1, tenant);
+            statement.execute();
         }
     }
 
