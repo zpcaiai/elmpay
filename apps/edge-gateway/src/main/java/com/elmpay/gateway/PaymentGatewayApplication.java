@@ -26,7 +26,8 @@ public final class PaymentGatewayApplication {
         }
         HttpServer server = businessServer(runtime.mode(), environment, port);
         HttpServer health = HttpServer.create(listenerAddress(runtime.mode(), healthPort), 16);
-        health.createContext("/", new GatewayHealthHandler(runtime));
+        GatewayHealthHandler healthHandler = new GatewayHealthHandler(runtime);
+        health.createContext("/", healthHandler);
         CommerceHttpHandler commerce = new CommerceHttpHandler(runtime.authenticator(),
                 CommerceRuntimeFactory.create(environment));
         server.createContext("/v1/billing", commerce);
@@ -47,6 +48,7 @@ public final class PaymentGatewayApplication {
         server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
         health.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            healthHandler.beginDrain();
             server.stop(Math.toIntExact(Duration.ofSeconds(15).toSeconds()));
             health.stop(Math.toIntExact(Duration.ofSeconds(5).toSeconds()));
             runtime.adminCommands().close();

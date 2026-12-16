@@ -59,7 +59,8 @@ final class PaymentGatewayApplicationTest {
     void healthListenerHasNoBusinessCapability() throws Exception {
         RuntimeComponents components = localRuntime();
         HttpServer health = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 4);
-        health.createContext("/", new GatewayHealthHandler(components));
+        GatewayHealthHandler handler = new GatewayHealthHandler(components);
+        health.createContext("/", handler);
         health.start();
         try {
             URI base = URI.create("http://127.0.0.1:" + health.getAddress().getPort());
@@ -68,6 +69,11 @@ final class PaymentGatewayApplicationTest {
                     base.resolve("/health/live")).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             assertEquals(200, live.statusCode());
+            assertReadiness(client, base.resolve("/health/ready"), 200, "ready");
+            handler.beginDrain();
+            assertReadiness(client, base.resolve("/health/ready"), 503, "not_ready");
+            assertEquals(200, client.send(HttpRequest.newBuilder(base.resolve("/health/live")).GET().build(),
+                    HttpResponse.BodyHandlers.discarding()).statusCode());
             HttpResponse<String> business = client.send(HttpRequest.newBuilder(
                     base.resolve("/v1/payment_intents")).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
