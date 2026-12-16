@@ -30,6 +30,11 @@ final class DatabaseMigratorTest {
     }
 
     @Test
+    void migratesEmptyDatabaseAndVerifiesGatewayStartupSchema() throws Exception {
+        withMigrationDatabase(DatabaseMigratorTest::assertColdMigration);
+    }
+
+    @Test
     void installsAdminDispatchTriggerAndEnforcesAttemptCounters() throws Exception {
         withMigrationDatabase((target, admin) -> assertAdminDispatchTrigger(target));
     }
@@ -708,6 +713,63 @@ final class DatabaseMigratorTest {
             assertEquals("database schema history table is synthetic or over-privileged",
                     assertThrows(InvocationTargetException.class,
                             () -> guard.invoke(null, gateway, false)).getCause().getMessage());
+        }
+    }
+
+    private static void assertColdMigration(String target, String admin) throws Exception {
+        try (Connection setup = DriverManager.getConnection(target, admin, "");
+                Statement ddl = setup.createStatement()) {
+            ddl.execute("ALTER SCHEMA public OWNER TO elmpay_migrator");
+        }
+        DataSource owner = postgresSource(target, "elmpay_migrator");
+        DataSource gateway = postgresSource(target, "elmpay_edge_gateway");
+        var migrator = new DatabaseMigrator(owner);
+        var history = new DatabaseMigrator(gateway);
+        var startup = new PaymentAdminCommandSchemaVerifier(gateway);
+        migrator.migrate();
+        history.verifyApplied();
+        startup.verify();
+        String installed = migrationHistoryDigest(gateway);
+        migrator.migrate();
+        history.verifyApplied();
+        startup.verify();
+        assertEquals(installed, migrationHistoryDigest(gateway));
+
+        try (Connection connection = owner.getConnection(); Statement ddl = connection.createStatement()) {
+            ddl.execute("GRANT UPDATE ON public.elmpay_schema_history TO elmpay_edge_gateway");
+            try {
+                assertEquals("payment admin table privilege boundary is invalid",
+                        assertThrows(IllegalStateException.class, startup::verify).getMessage());
+            } finally {
+                ddl.execute("REVOKE UPDATE ON public.elmpay_schema_history FROM elmpay_edge_gateway");
+            }
+        }
+        startup.verify();
+    }
+
+    private static DataSource postgresSource(String target, String role) throws Exception {
+        var type = Class.forName("org.postgresql.ds.PGSimpleDataSource");
+        var source = type.getConstructor().newInstance();
+        type.getMethod("setURL", String.class).invoke(source, target);
+        type.getMethod("setUser", String.class).invoke(source, role);
+        return (DataSource) source;
+    }
+
+    private static String migrationHistoryDigest(DataSource gateway) throws SQLException {
+        try (Connection connection = gateway.getConnection(); Statement sql = connection.createStatement()) {
+            int migrations = DatabaseMigrator.migrationResources().size();
+            assertEquals(Integer.toString(migrations),
+                    scalar(sql, "SELECT count(*) FROM public.elmpay_schema_history"));
+            String digest = scalar(sql, """
+                    SELECT encode(sha256(convert_to(string_agg(
+                      version || ':' || checksum || ':' || installed_at::text, ',' ORDER BY version
+                    ), 'UTF8')), 'hex')
+                      FROM public.elmpay_schema_history
+                    """);
+            assertNotNull(digest);
+            System.out.printf("migration_history_jvm_pid=%d pg_backend_pid=%s migrations=%d db_postimage_sha256=%s%n",
+                    ProcessHandle.current().pid(), scalar(sql, "SELECT pg_backend_pid()"), migrations, digest);
+            return digest;
         }
     }
 

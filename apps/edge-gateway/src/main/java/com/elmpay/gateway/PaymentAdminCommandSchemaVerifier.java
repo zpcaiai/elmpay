@@ -17,6 +17,7 @@ final class PaymentAdminCommandSchemaVerifier {
     private static final Set<String> COLUMN_PRIVILEGES = Set.of("SELECT", "INSERT", "UPDATE",
             "REFERENCES");
     private static final Map<String, Set<String>> EXPECTED = Map.ofEntries(
+            Map.entry("elmpay_schema_history", Set.of("SELECT")),
             Map.entry("admin_domain_command", Set.of()),
             Map.entry("admin_domain_command_signal", Set.of()),
             Map.entry("admin_action_effect_receipt", Set.of()),
@@ -64,7 +65,7 @@ final class PaymentAdminCommandSchemaVerifier {
             Map.entry("risk_runtime_list_entry", Set.of()),
             Map.entry("risk_runtime_case_resolution", Set.of()));
     private static final List<String> FORCE_RLS = EXPECTED.keySet().stream()
-            .filter(table -> !Set.of("rollout_execution", "admin_rollout_stage_approval",
+            .filter(table -> !Set.of("elmpay_schema_history", "rollout_execution", "admin_rollout_stage_approval",
                     "risk_runtime_operation_request", "risk_runtime_list_entry",
                     "risk_runtime_case_resolution").contains(table))
             .toList();
