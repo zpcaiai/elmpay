@@ -41,6 +41,12 @@ final class DatabaseMigratorTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    void backfillsLegacyPaymentAttemptLeasesForEachTenant(boolean populated) throws Exception {
+        withMigrationDatabase((target, admin) -> assertAttemptLeaseBackfill(target, populated));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     void backfillsOutboxDeliveryUnderForcedRls(boolean populated) throws Exception {
         withMigrationDatabase((target, admin) -> assertOutboxBackfill(target, populated));
     }
@@ -335,15 +341,7 @@ final class DatabaseMigratorTest {
             applyMigration(owner, "db/migration/V032__payment_runtime.sql");
             if (!fixture.equals("empty")) {
                 sql.execute("SET LOCAL app.tenant_id = '" + tenantA + "'");
-                sql.execute("""
-                        INSERT INTO public.payment_intent
-                        (id, tenant_id, project_id, merchant_id, external_reference, amount_minor, currency,
-                         state, allowed_methods, confirmation_mode, region, idempotency_key,
-                         expires_at, created_at, updated_at)
-                        VALUES ('%s', '%s', gen_random_uuid(), gen_random_uuid(), 'legacy-payment', 900,
-                                'USD', 'created', ARRAY['card'], 'automatic', 'test', 'payment-key',
-                                now() + interval '1 hour', now(), now())
-                        """.formatted(payment, tenantA));
+                insertLegacyPayment(sql, tenantA, payment);
                 sql.execute(SqlScripts.split(resource(version)).getFirst());
                 insertRefund(sql, refund, fixture.equals("same tenant") ? tenantA : tenantB, payment);
                 sql.execute("ALTER TABLE public.refund ENABLE ROW LEVEL SECURITY");
@@ -397,6 +395,81 @@ final class DatabaseMigratorTest {
                 assertEquals("1", scalar(sql, "SELECT count(*) FROM public.refund"));
             }
         }
+    }
+
+    private static void assertAttemptLeaseBackfill(String target, boolean populated) throws Exception {
+        String tenantA = "10000000-0000-0000-0000-000000000001";
+        String tenantB = "10000000-0000-0000-0000-000000000002";
+        String version = "db/migration/V036_1__payment_attempt_leases.sql";
+        try (Connection owner = DriverManager.getConnection(target, "elmpay_migrator", "");
+                Statement sql = owner.createStatement()) {
+            sql.execute("""
+                    CREATE TABLE public.elmpay_schema_history (
+                        version text PRIMARY KEY, checksum char(64) NOT NULL, installed_at timestamptz NOT NULL
+                    )
+                    """);
+            owner.setAutoCommit(false);
+            applyMigration(owner, "db/migration/V032__payment_runtime.sql");
+            applyMigration(owner, "db/migration/V036__payment_attempt_close.sql");
+            if (populated) {
+                insertLegacyAttempt(sql, tenantA, "20000000-0000-0000-0000-000000000001", "succeeded");
+                insertLegacyAttempt(sql, tenantB, "20000000-0000-0000-0000-000000000002", "pending");
+            }
+            owner.commit();
+            applyMigration(owner, version);
+            assertEquals("1218da6ee6875e45600c8d8a46bc02e082853fe169fc06c761ddbfbd11a3b7c1",
+                    scalar(sql, "SELECT checksum FROM public.elmpay_schema_history WHERE version='" + version + "'"));
+            assertEquals("yes", scalar(sql, """
+                    SELECT CASE WHEN c.relforcerowsecurity AND t.tgenabled='O' THEN 'yes' ELSE 'no' END
+                    FROM pg_class c JOIN pg_trigger t ON t.tgrelid=c.oid
+                    WHERE c.oid='public.payment_attempt'::regclass AND t.tgname='payment_attempt_final_guard'
+                    """));
+            assertEquals("1", scalar(sql, """
+                    SELECT count(*) FROM pg_policies WHERE schemaname='public' AND tablename='payment_attempt'
+                    """));
+            for (String tenant : List.of(tenantA, tenantB)) {
+                sql.execute("SET LOCAL app.tenant_id = '" + tenant + "'");
+                assertEquals(populated ? "1:1" : "0:0", scalar(sql, """
+                        SELECT count(*) || ':' || count(*) FILTER (
+                            WHERE lease_owner = 'legacy:' || id::text AND fencing_token = 1
+                              AND lease_expires_at = COALESCE(settled_at, started_at))
+                        FROM public.payment_attempt
+                        """));
+            }
+            owner.commit();
+            if (populated) {
+                owner.setAutoCommit(true);
+                sql.execute("SET app.tenant_id = '" + tenantA + "'");
+                assertEquals("P0001", assertThrows(SQLException.class,
+                        () -> sql.executeUpdate("UPDATE public.payment_attempt SET fencing_token = 2")).getSQLState());
+            }
+        }
+    }
+
+    private static void insertLegacyAttempt(Statement sql, String tenant, String payment, String state)
+            throws SQLException {
+        sql.execute("SET LOCAL app.tenant_id = '" + tenant + "'");
+        insertLegacyPayment(sql, tenant, payment);
+        sql.execute("""
+                INSERT INTO public.payment_attempt
+                (id, tenant_id, payment_intent_id, provider_account_id, provider, operation, sequence,
+                 request_digest, idempotency_key, state, started_at, settled_at)
+                VALUES (gen_random_uuid(), '%s', '%s', gen_random_uuid(), 'stripe', 'payment', 1,
+                        repeat('a',64), 'attempt-key', '%s', now() - interval '1 minute',
+                        CASE WHEN '%s'='succeeded' THEN now() END)
+                """.formatted(tenant, payment, state, state));
+    }
+
+    private static void insertLegacyPayment(Statement sql, String tenant, String payment) throws SQLException {
+        sql.execute("""
+                INSERT INTO public.payment_intent
+                (id, tenant_id, project_id, merchant_id, external_reference, amount_minor, currency,
+                 state, allowed_methods, confirmation_mode, region, idempotency_key,
+                 expires_at, created_at, updated_at)
+                VALUES ('%s', '%s', gen_random_uuid(), gen_random_uuid(), 'legacy-payment', 900,
+                        'USD', 'created', ARRAY['card'], 'automatic', 'test', 'payment-key',
+                        now() + interval '1 hour', now(), now())
+                """.formatted(payment, tenant));
     }
 
     private static void insertRefund(Statement sql, String refund, String tenant, String payment)
