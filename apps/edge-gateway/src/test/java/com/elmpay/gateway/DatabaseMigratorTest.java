@@ -40,6 +40,12 @@ final class DatabaseMigratorTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"empty", "valid account", "foreign project"})
+    void validatesLegacyProviderBindingsAndRejectsWrongProject(String fixture) throws Exception {
+        withMigrationDatabase((target, admin) -> assertProviderBindingUpgrade(target, fixture));
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"empty", "same tenant", "foreign tenant"})
     void validatesRefundReferencesWithNoSessionTenant(String fixture) throws Exception {
         withMigrationDatabase((target, admin) -> assertRefundReferences(target, fixture));
@@ -321,12 +327,7 @@ final class DatabaseMigratorTest {
                     )
                     """);
             owner.setAutoCommit(false);
-            List<String> resources = DatabaseMigrator.migrationResources();
-            int cutoff = resources.indexOf(version);
-            assertTrue(cutoff > 0);
-            for (String resource : resources.subList(0, cutoff)) {
-                applyMigration(owner, resource);
-            }
+            applyBefore(owner, version);
             owner.commit();
             try (Connection worker = DriverManager.getConnection(target, "elmpay_worker", "");
                     Statement runtime = worker.createStatement()) {
@@ -349,6 +350,108 @@ final class DatabaseMigratorTest {
                     """));
             owner.commit();
         }
+    }
+
+    private static void applyBefore(Connection owner, String version) throws Exception {
+        List<String> resources = DatabaseMigrator.migrationResources();
+        int cutoff = resources.indexOf(version);
+        assertTrue(cutoff > 0);
+        for (String resource : resources.subList(0, cutoff)) {
+            applyMigration(owner, resource);
+        }
+    }
+
+    private static void assertProviderBindingUpgrade(String target, String fixture) throws Exception {
+        String version = "db/migration/V105__provider_tenant_binding_hardening.sql";
+        try (Connection owner = DriverManager.getConnection(target, "elmpay_migrator", "");
+                Statement sql = owner.createStatement()) {
+            sql.execute("""
+                    CREATE TABLE public.elmpay_schema_history (
+                        version text PRIMARY KEY, checksum char(64) NOT NULL, installed_at timestamptz NOT NULL
+                    )
+                    """);
+            owner.setAutoCommit(false);
+            applyBefore(owner, version);
+            if (!fixture.equals("empty")) {
+                insertLegacyProviderBinding(sql, fixture.equals("foreign project"));
+            }
+            owner.commit();
+            if (fixture.equals("foreign project")) {
+                SQLException rejected = assertThrows(SQLException.class, () -> applyMigration(owner, version));
+                assertEquals("23514", rejected.getSQLState());
+                assertTrue(rejected.getMessage().contains("legacy payment attempt crosses tenant/project/provider"));
+                owner.rollback();
+            } else {
+                applyMigration(owner, version);
+                assertEquals("200f6ecea8a5b7fcf50d7f8f5c7054243c44c82c81955b801782567bebee687d",
+                        scalar(sql, "SELECT checksum FROM public.elmpay_schema_history WHERE version='" + version + "'"));
+                try (var check = owner.prepareStatement("""
+                        SELECT count(*) FROM pg_constraint c
+                        WHERE c.conname = ? AND c.contype='f' AND c.convalidated
+                        """)) {
+                    List<String> validations = SqlScripts.split(resource(version)).stream()
+                            .filter(command -> command.contains(" VALIDATE CONSTRAINT ")).toList();
+                    assertEquals(25, validations.size());
+                    for (String command : validations) {
+                        check.setString(1, command.substring(command.lastIndexOf(' ') + 1));
+                        try (ResultSet result = check.executeQuery()) {
+                            assertTrue(result.next());
+                            assertEquals(1, result.getInt(1));
+                        }
+                    }
+                }
+            }
+            assertEquals("0", scalar(sql, """
+                    SELECT count(*) FROM pg_policies WHERE policyname='elmpay_v105_binding_validation'
+                    """));
+            owner.commit();
+        }
+    }
+
+    private static void insertLegacyProviderBinding(Statement sql, boolean foreignProject) throws SQLException {
+        sql.execute("SET LOCAL app.tenant_id = '10000000-0000-0000-0000-000000000001'");
+        sql.execute("""
+                INSERT INTO public.tenant(id, code, display_name, status, data_residency)
+                VALUES (current_setting('app.tenant_id')::uuid, 'legacy', 'Legacy test', 'active', 'test')
+                """);
+        sql.execute("""
+                INSERT INTO public.project(id, tenant_id, code, display_name, status)
+                VALUES ('30000000-0000-0000-0000-000000000001', current_setting('app.tenant_id')::uuid,
+                         'valid', 'Valid', 'active'),
+                       ('30000000-0000-0000-0000-000000000002', current_setting('app.tenant_id')::uuid,
+                         'other', 'Other', 'active')
+                """);
+        sql.execute("""
+                INSERT INTO public.merchant(id, tenant_id, legal_name, settlement_mode, status)
+                VALUES ('40000000-0000-0000-0000-000000000001', current_setting('app.tenant_id')::uuid,
+                        'Test Merchant', 'direct_to_merchant', 'active')
+                """);
+        sql.execute("""
+                INSERT INTO public.provider_account
+                (id, tenant_id, project_id, merchant_id, provider, provider_merchant_id, credential_ref,
+                 credential_version, environment, status)
+                VALUES ('50000000-0000-0000-0000-000000000001', current_setting('app.tenant_id')::uuid,
+                        '30000000-0000-0000-0000-00000000000%s', '40000000-0000-0000-0000-000000000001',
+                        'stripe', 'legacy-provider', 'vault://test-only', '1', 'sandbox', 'active')
+                """.formatted(foreignProject ? "2" : "1"));
+        sql.execute("""
+                INSERT INTO public.payment_intent
+                (id, tenant_id, project_id, merchant_id, external_reference, amount_minor, currency, state,
+                 allowed_methods, confirmation_mode, region, idempotency_key, expires_at, created_at, updated_at)
+                VALUES ('20000000-0000-0000-0000-000000000001', current_setting('app.tenant_id')::uuid,
+                        '30000000-0000-0000-0000-000000000001', '40000000-0000-0000-0000-000000000001',
+                        'legacy-payment', 900, 'USD', 'created', ARRAY['card'], 'automatic', 'test',
+                        'payment-key', now() + interval '1 minute', now(), now())
+                """);
+        sql.execute("""
+                INSERT INTO public.payment_attempt
+                (id, tenant_id, payment_intent_id, provider_account_id, provider, operation, sequence,
+                 request_digest, idempotency_key, state, started_at, lease_owner, fencing_token, lease_expires_at)
+                VALUES (gen_random_uuid(), current_setting('app.tenant_id')::uuid,
+                        '20000000-0000-0000-0000-000000000001', '50000000-0000-0000-0000-000000000001',
+                        'stripe', 'payment', 1, repeat('a',64), 'attempt-key', 'pending',
+                        now(), 'test-worker', 1, now() + interval '1 minute')
+                """);
     }
 
     private static void insertLegacyEvent(Statement sql, String tenant, String event) throws SQLException {

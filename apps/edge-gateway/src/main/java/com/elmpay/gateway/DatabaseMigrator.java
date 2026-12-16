@@ -91,6 +91,18 @@ public final class DatabaseMigrator {
     private static final Set<String> LEGACY_ADMIN_QUEUE_CATALOG_COMMANDS = Set.of(
             "05b7d097bfa227b35c49c5a80371a0a2030656c89b35336b492be3e493f41139",
             "1d8de15b8bb54145434f32039187b3c5077ae30ebc402adf3aa749dff7838d56");
+    private static final String PROVIDER_BINDING = "db/migration/V105__provider_tenant_binding_hardening.sql";
+    private static final String LEGACY_PROVIDER_BINDING_SHA =
+            "200f6ecea8a5b7fcf50d7f8f5c7054243c44c82c81955b801782567bebee687d";
+    // Referencing and referenced tables, in the order their DDL first acquires locks.
+    private static final List<String> PROVIDER_BINDING_TABLES = List.of(
+            "public.project", "public.merchant", "public.provider_account", "public.payment_intent",
+            "public.payment_attempt", "public.checkout_session", "public.provider_capability",
+            "public.routing_rule", "public.routing_policy_rule", "public.routing_decision",
+            "public.checkout_provider_sdk_audit", "public.provider_effect_expectation", "public.refund",
+            "public.provider_call_circuit", "public.provider_call_outcome", "public.merchant_onboarding");
+    private static final String PROVIDER_VALIDATION_POLICY = "elmpay_v105_binding_validation";
+    private static final String EMPTY_TENANT_UUID = "00000000-0000-0000-0000-000000000000";
     private static final List<String> MIGRATIONS = List.of(
             "db/migration/V032__payment_runtime.sql",
             "db/migration/V032_1__payment_intent_empty_tenant_rls.sql",
@@ -137,7 +149,7 @@ public final class DatabaseMigrator {
             ADMIN_QUEUE,
             "db/migration/V104__reconciliation_scheduler_hardening.sql",
             "db/migration/V100__provider_call_circuit.sql",
-            "db/migration/V105__provider_tenant_binding_hardening.sql",
+            PROVIDER_BINDING,
             "db/migration/V106__tenant_partition_maintenance_hardening.sql",
             "db/migration/V107__runtime_role_acl_manifest.sql",
             "db/migration/V108__webhook_recovery_rounds.sql",
@@ -265,6 +277,8 @@ public final class DatabaseMigrator {
                     List.of("public.payment_attempt"));
             default -> null;
         };
+        String providerValidationTenant = PROVIDER_BINDING.equals(resource)
+                ? startProviderBindingValidation(connection, checksum) : null;
         for (String sql : commands) {
             if (freshWebhookInbox && LEGACY_WEBHOOK_LOOKUP_DDL_SHA.equals(sha256(sql))) {
                 // Install the scoped replacement before the historical privilege statements.
@@ -295,6 +309,12 @@ public final class DatabaseMigrator {
         if (tenantBackfill != null) {
             setMigrationTenant(connection, tenantBackfill.previousTenant());
         }
+        if (providerValidationTenant != null) {
+            try (Statement statement = connection.createStatement()) {
+                dropMigrationReadPolicies(statement, PROVIDER_VALIDATION_POLICY, PROVIDER_BINDING_TABLES);
+            }
+            setMigrationTenant(connection, providerValidationTenant);
+        }
         try (PreparedStatement statement = connection.prepareStatement("""
                 INSERT INTO public.elmpay_schema_history(version, checksum, installed_at)
                 VALUES (?, ?, clock_timestamp())
@@ -310,17 +330,25 @@ public final class DatabaseMigrator {
     private static void validateLegacyRefundReferences(Statement statement, String foreignKey) throws SQLException {
         // FK validation must see both sides, including older rows hidden by the session's RLS scope.
         // Keep the temporary read policies in the same transaction as the validated constraint.
-        statement.execute("""
-                CREATE POLICY elmpay_v034_fk_validation ON public.refund
-                  FOR SELECT TO CURRENT_USER USING (tenant_id IS NOT NULL)
-                """);
-        statement.execute("""
-                CREATE POLICY elmpay_v034_fk_validation ON public.payment_intent
-                  FOR SELECT TO CURRENT_USER USING (tenant_id IS NOT NULL)
-                """);
+        List<String> tables = List.of("public.refund", "public.payment_intent");
+        String policy = "elmpay_v034_fk_validation";
+        addMigrationReadPolicies(statement, policy, tables);
         statement.execute(foreignKey);
-        statement.execute("DROP POLICY elmpay_v034_fk_validation ON public.payment_intent");
-        statement.execute("DROP POLICY elmpay_v034_fk_validation ON public.refund");
+        dropMigrationReadPolicies(statement, policy, tables);
+    }
+
+    private static String startProviderBindingValidation(Connection connection, String checksum) throws SQLException {
+        if (!LEGACY_PROVIDER_BINDING_SHA.equals(checksum)) {
+            throw new IllegalStateException("historical provider binding migration has changed");
+        }
+        try (Statement statement = connection.createStatement()) {
+            String previous = currentMigrationTenant(statement);
+            setMigrationTenant(connection, EMPTY_TENANT_UUID);
+            // V105 validates all prior rows and changes no tenant-bound row values.
+            // The dedicated migration session can read those rows only until its validation ends.
+            addMigrationReadPolicies(statement, PROVIDER_VALIDATION_POLICY, PROVIDER_BINDING_TABLES);
+            return previous;
+        }
     }
 
     private static TenantBackfill discoverBackfillTenants(Connection connection, String resource, String checksum,
@@ -333,16 +361,9 @@ public final class DatabaseMigrator {
         try (Statement sql = connection.createStatement()) {
             // Match the DDL lock order and keep the source tenant set stable through commit.
             sql.execute("LOCK TABLE " + String.join(", ", tables) + " IN ACCESS EXCLUSIVE MODE");
-            String previous;
-            try (ResultSet result = sql.executeQuery("SELECT current_setting('app.tenant_id', true)")) {
-                result.next();
-                previous = Objects.toString(result.getString(1), "");
-            }
-            setMigrationTenant(connection, "00000000-0000-0000-0000-000000000000");
-            for (String table : tables) {
-                sql.execute("CREATE POLICY elmpay_backfill_discover ON " + table
-                        + " FOR SELECT TO CURRENT_USER USING (tenant_id IS NOT NULL)");
-            }
+            String previous = currentMigrationTenant(sql);
+            setMigrationTenant(connection, EMPTY_TENANT_UUID);
+            addMigrationReadPolicies(sql, "elmpay_backfill_discover", tables);
             var tenants = new ArrayList<String>();
             List<String> scans = tables.stream().map(table -> "SELECT DISTINCT tenant_id FROM " + table).toList();
             try (ResultSet result = sql.executeQuery(String.join(" UNION ", scans) + " ORDER BY tenant_id")) {
@@ -350,10 +371,28 @@ public final class DatabaseMigrator {
                     tenants.add(result.getString(1));
                 }
             }
-            for (String table : tables.reversed()) {
-                sql.execute("DROP POLICY elmpay_backfill_discover ON " + table);
-            }
+            dropMigrationReadPolicies(sql, "elmpay_backfill_discover", tables);
             return new TenantBackfill(previous, tenants, scopedCommands);
+        }
+    }
+
+    private static void addMigrationReadPolicies(Statement sql, String policy, List<String> tables) throws SQLException {
+        for (String table : tables) {
+            sql.execute("CREATE POLICY " + policy + " ON " + table
+                    + " FOR SELECT TO CURRENT_USER USING (tenant_id IS NOT NULL)");
+        }
+    }
+
+    private static void dropMigrationReadPolicies(Statement sql, String policy, List<String> tables) throws SQLException {
+        for (String table : tables.reversed()) {
+            sql.execute("DROP POLICY " + policy + " ON " + table);
+        }
+    }
+
+    private static String currentMigrationTenant(Statement sql) throws SQLException {
+        try (ResultSet result = sql.executeQuery("SELECT current_setting('app.tenant_id', true)")) {
+            result.next();
+            return Objects.toString(result.getString(1), "");
         }
     }
 
