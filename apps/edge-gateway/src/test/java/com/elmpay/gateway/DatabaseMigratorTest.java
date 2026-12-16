@@ -19,8 +19,126 @@ import java.util.List;
 import java.util.UUID;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 final class DatabaseMigratorTest {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void endpointResolverUsesForcedRlsOnFreshAndExistingDatabases(boolean existing) throws Exception {
+        String url = LoopbackPostgresTestCluster.jdbcUrl();
+        assertTrue(url.matches("jdbc:postgresql://127\\.0\\.0\\.1:[0-9]+/elmpay_p1_[a-z0-9_]+"));
+        String admin = LoopbackPostgresTestCluster.adminUser();
+        String suffix = UUID.randomUUID().toString().replace("-", "");
+        String owner = "p1_lookup_owner_" + suffix;
+        String gateway = "p1_lookup_gateway_" + suffix;
+        String database = "p1_lookup_" + suffix;
+        String databaseUrl = url.substring(0, url.lastIndexOf('/') + 1) + database;
+        try (Connection cluster = DriverManager.getConnection(url, admin, "");
+                Statement provision = cluster.createStatement()) {
+            provision.execute("CREATE ROLE " + owner + " NOLOGIN NOSUPERUSER NOBYPASSRLS");
+            provision.execute("CREATE ROLE " + gateway + " NOLOGIN NOSUPERUSER NOBYPASSRLS");
+            provision.execute("CREATE DATABASE " + database + " OWNER " + owner);
+            try (Connection target = DriverManager.getConnection(databaseUrl, admin, "");
+                    Statement sql = target.createStatement()) {
+                assertEndpointResolver(target, sql, owner, gateway, existing);
+            } finally {
+                provision.execute("DROP DATABASE " + database);
+            }
+        }
+    }
+
+    private static void assertEndpointResolver(Connection target, Statement sql, String owner,
+            String gateway, boolean existing) throws Exception {
+        String original = "db/migration/V037__provider_webhook_inbox.sql";
+        String resolver = "db/migration/V037_5__provider_webhook_endpoint_lookup_rls.sql";
+        String checksum = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                .digest(resource(original).getBytes(StandardCharsets.UTF_8)));
+        if (existing) {
+            for (String command : SqlScripts.split(resource(original))) {
+                sql.execute(command);
+            }
+            sql.execute("ALTER TABLE webhook_ingress_endpoint OWNER TO " + owner);
+            sql.execute("ALTER FUNCTION elmpay_resolve_webhook_ingress_endpoint(text) OWNER TO " + owner);
+            sql.execute("GRANT EXECUTE ON FUNCTION elmpay_resolve_webhook_ingress_endpoint(text) TO " + gateway);
+        }
+        sql.execute("SET ROLE " + owner);
+        sql.execute("CREATE TABLE public.elmpay_schema_history "
+                + "(version text PRIMARY KEY, checksum char(64) NOT NULL, installed_at timestamptz NOT NULL)");
+        if (existing) {
+            try (var history = target.prepareStatement(
+                    "INSERT INTO public.elmpay_schema_history VALUES (?,?,now())")) {
+                history.setString(1, original);
+                history.setString(2, checksum);
+                history.executeUpdate();
+            }
+        }
+
+        target.setAutoCommit(false);
+        var searchPath = DatabaseMigrator.class.getDeclaredMethod("setSafeSearchPath", Connection.class);
+        searchPath.setAccessible(true);
+        searchPath.invoke(null, target);
+        assertEquals("pg_catalog", scalar(sql, "SELECT (current_schemas(true))[1]::text"));
+        assertEquals("public", scalar(sql, "SELECT current_schema()"));
+        var apply = DatabaseMigrator.class.getDeclaredMethod("apply", Connection.class, String.class);
+        apply.setAccessible(true);
+        try {
+            for (String migration : DatabaseMigrator.migrationResources()) {
+                if (migration.equals(original) || migration.equals(resolver)) {
+                    apply.invoke(null, target, migration);
+                }
+            }
+            target.commit();
+        } catch (InvocationTargetException failure) {
+            target.rollback();
+            throw (Exception) failure.getCause();
+        }
+        target.setAutoCommit(true);
+        assertEquals(checksum, scalar(sql, "SELECT checksum FROM public.elmpay_schema_history WHERE version='" + original + "'"));
+        for (String[] endpoint : List.of(new String[] {"tenant_a", "a", "ACTIVE"},
+                new String[] {"tenant_b", "b", "ACTIVE"}, new String[] {"tenant_c", "c", "REVOKED"})) {
+            sql.execute("SELECT set_config('app.tenant_id','" + endpoint[0] + "',false)");
+            sql.execute("""
+                    INSERT INTO public.webhook_ingress_endpoint
+                        (endpoint_id, token_digest, tenant_id, project_id, provider,
+                         merchant_account_id, status, created_at)
+                    VALUES ('%s',repeat('%s',64),'%s','project_one','stripe','merchant_one','%s', now())
+                    """.formatted(endpoint[0], endpoint[1], endpoint[0], endpoint[2]));
+        }
+        assertEquals("true", scalar(sql, """
+                SELECT relforcerowsecurity::text FROM pg_class WHERE oid='public.webhook_ingress_endpoint'::regclass
+                """));
+        assertEquals("false", scalar(sql, """
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_proc p,
+                        LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) acl
+                    WHERE p.oid='public.elmpay_resolve_webhook_ingress_endpoint(text)'::regprocedure
+                      AND acl.grantee=0 AND acl.privilege_type='EXECUTE'
+                )::text
+                """));
+        if (!existing) {
+            sql.execute("GRANT EXECUTE ON FUNCTION elmpay_resolve_webhook_ingress_endpoint(text) TO " + gateway);
+        }
+        sql.execute("RESET ROLE");
+        sql.execute("SET ROLE " + gateway);
+        sql.execute("SET app.webhook_endpoint_lookup_digest = 'caller-setting'");
+        sql.execute("SET app.tenant_id = 'tenant_c'");
+        assertEquals("tenant_a", scalar(sql,
+                "SELECT tenant_id FROM public.elmpay_resolve_webhook_ingress_endpoint(repeat('a',64))"));
+        assertEquals("tenant_b", scalar(sql,
+                "SELECT tenant_id FROM public.elmpay_resolve_webhook_ingress_endpoint(repeat('b',64))"));
+        assertEquals("0", scalar(sql,
+                "SELECT count(*) FROM public.elmpay_resolve_webhook_ingress_endpoint(repeat('c',64))"));
+        assertEquals("0", scalar(sql,
+                "SELECT count(*) FROM public.elmpay_resolve_webhook_ingress_endpoint('invalid')"));
+        assertEquals("caller-setting", scalar(sql, "SELECT current_setting('app.webhook_endpoint_lookup_digest')"));
+        assertEquals("42501", assertThrows(SQLException.class,
+                () -> sql.executeQuery("SELECT * FROM public.webhook_ingress_endpoint")).getSQLState());
+        sql.execute("RESET ROLE");
+        sql.execute("SET ROLE " + owner);
+        assertEquals(resolver, scalar(sql, "SELECT version FROM public.elmpay_schema_history WHERE version='" + resolver + "'"));
+    }
+
     @Test
     void registeredWebhookMigrationsSupportTheVerifiedIngressStoreOnPostgres() throws Exception {
         String url = LoopbackPostgresTestCluster.jdbcUrl();
@@ -57,6 +175,8 @@ final class DatabaseMigratorTest {
                 sql.execute(command);
             }
             sql.execute("ALTER TABLE provider_webhook_inbox OWNER TO " + owner);
+            sql.execute("ALTER TABLE webhook_ingress_endpoint OWNER TO " + owner);
+            sql.execute("ALTER FUNCTION elmpay_resolve_webhook_ingress_endpoint(text) OWNER TO " + owner);
             sql.execute("SET ROLE " + owner);
             sql.execute("SELECT set_config('app.tenant_id','" + tenant + "',false)");
             sql.execute("""
@@ -415,6 +535,7 @@ final class DatabaseMigratorTest {
                 "db/migration/V037_2__provider_webhook_processor_runtime.sql",
                 "db/migration/V037_3__provider_webhook_raw_body_retirement.sql",
                 "db/migration/V037_4__provider_webhook_canonical_amount.sql",
+                "db/migration/V037_5__provider_webhook_endpoint_lookup_rls.sql",
                 "db/migration/V038__business_webhook_delivery.sql",
                 "db/migration/V039__payment_timeline_read_model.sql",
                 "db/migration/V054__apple_pay_lifecycle.sql",

@@ -20,6 +20,13 @@ public final class DatabaseMigrator {
     static final String MIGRATION_ROLE = "elmpay_migrator";
     private static final int ADVISORY_NAMESPACE = 1_163_158_352;
     private static final int ADVISORY_KEY = 1;
+    private static final String WEBHOOK_INBOX = "db/migration/V037__provider_webhook_inbox.sql";
+    private static final String WEBHOOK_LOOKUP_RLS =
+            "db/migration/V037_5__provider_webhook_endpoint_lookup_rls.sql";
+    private static final String LEGACY_WEBHOOK_INBOX_SHA =
+            "8a89bad1bf52e1590571a293a8b22d9eb6a46bbceea8e365818246316fe0e212";
+    private static final String LEGACY_WEBHOOK_LOOKUP_DDL_SHA =
+            "6a1bc474944afa79bfe3ddf3166ada0c7d29bade52abc9230fb764a5fad192d9";
     private static final List<String> MIGRATIONS = List.of(
             "db/migration/V032__payment_runtime.sql",
             "db/migration/V012__event_delivery_runtime.sql",
@@ -38,11 +45,12 @@ public final class DatabaseMigrator {
             "db/migration/V036__payment_attempt_close.sql",
             "db/migration/V036_1__payment_attempt_leases.sql",
             "db/migration/V036_2__verified_provider_effect_runtime.sql",
-            "db/migration/V037__provider_webhook_inbox.sql",
+            WEBHOOK_INBOX,
             "db/migration/V037_1__provider_webhook_processing.sql",
             "db/migration/V037_2__provider_webhook_processor_runtime.sql",
             "db/migration/V037_3__provider_webhook_raw_body_retirement.sql",
             "db/migration/V037_4__provider_webhook_canonical_amount.sql",
+            WEBHOOK_LOOKUP_RLS,
             "db/migration/V038__business_webhook_delivery.sql",
             "db/migration/V039__payment_timeline_read_model.sql",
             "db/migration/V054__apple_pay_lifecycle.sql",
@@ -162,7 +170,17 @@ public final class DatabaseMigrator {
             }
             return;
         }
+        boolean freshWebhookInbox = WEBHOOK_INBOX.equals(resource);
+        if (freshWebhookInbox && !LEGACY_WEBHOOK_INBOX_SHA.equals(checksum)) {
+            throw new IllegalStateException("historical webhook inbox migration has changed");
+        }
         for (String sql : SqlScripts.split(script)) {
+            if (freshWebhookInbox && LEGACY_WEBHOOK_LOOKUP_DDL_SHA.equals(sha256(sql))) {
+                // Install the scoped replacement before the historical privilege statements.
+                // Both migration receipts commit in the same transaction.
+                apply(connection, WEBHOOK_LOOKUP_RLS);
+                continue;
+            }
             try (Statement statement = connection.createStatement()) {
                 statement.execute(sql);
             }
@@ -191,7 +209,7 @@ public final class DatabaseMigrator {
 
     private static void setSafeSearchPath(Connection connection) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT set_config('search_path', 'pg_catalog,public,pg_temp', true)")) {
+                "SELECT set_config('search_path', 'public,pg_temp', true)")) {
             statement.execute();
         }
     }
@@ -221,7 +239,7 @@ public final class DatabaseMigrator {
                     || result.getBoolean(4) || result.getBoolean(5) || result.getBoolean(6)
                     || result.getBoolean(7) || result.getBoolean(8) || result.getBoolean(9)
                     || !result.getBoolean(10) || !result.getBoolean(11)
-                    || !"pg_catalog,public,pg_temp".equals(result.getString(12))) {
+                    || !"public,pg_temp".equals(result.getString(12))) {
                 throw new IllegalStateException(
                         "database migration requires the dedicated non-superuser owner role");
             }
