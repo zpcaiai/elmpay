@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -42,6 +43,57 @@ final class DurablePaymentLinkServiceTest {
     }
 
     @Test
+    void retryAfterRotationUsesThePersistedMacVersion() {
+        CapturingRepository repository = new CapturingRepository();
+        byte[] oldKey = new byte[32];
+        byte[] newKey = new byte[32];
+        java.util.Arrays.fill(oldKey, (byte) 0x57);
+        java.util.Arrays.fill(newKey, (byte) 0x58);
+        var original = new HmacPaymentLinkSigner(Map.of("link-v1", oldKey), "link-v1");
+        var current = new HmacPaymentLinkSigner(Map.of("link-v1", oldKey, "link-v2", newKey), "link-v2");
+        DurablePaymentLinkService firstProcess = new DurablePaymentLinkService(repository, original,
+                Clock.fixed(NOW, ZoneOffset.UTC));
+        var first = firstProcess.create(TENANT, PROJECT, SESSION, Duration.ofMinutes(5), "rotate-link");
+
+        PaymentLinkSigner rotated = new PaymentLinkSigner() {
+            @Override
+            public Signature sign(byte[] payload) {
+                return current.sign(payload);
+            }
+
+            @Override
+            public Signature signWithVersion(String version, byte[] payload) {
+                return switch (version) {
+                    case "link-v1" -> original.sign(payload);
+                    case "link-v2" -> current.sign(payload);
+                    default -> throw new IllegalStateException("unknown test key version");
+                };
+            }
+
+            @Override
+            public String activeKeyVersion() {
+                return current.activeKeyVersion();
+            }
+
+            @Override
+            public boolean verify(String version, byte[] payload, String signature) {
+                return current.verify(version, payload, signature);
+            }
+
+            @Override
+            public boolean ready() {
+                return current.ready();
+            }
+        };
+        var afterRotation = new DurablePaymentLinkService(repository, rotated, Clock.fixed(NOW, ZoneOffset.UTC));
+        var replay = afterRotation.create(TENANT, PROJECT, SESSION, Duration.ofMinutes(5), "rotate-link");
+        assertEquals(first, replay);
+        assertEquals(SESSION, afterRotation.redeem(replay.token()).checkoutSessionId());
+        var newLink = afterRotation.create(TENANT, PROJECT, SESSION, Duration.ofMinutes(5), "new-link");
+        assertTrue(newLink.token().startsWith("v1.link-v2."));
+    }
+
+    @Test
     void conflictingReplayAndInvalidTtlFailClosed() {
         DurablePaymentLinkService links = service(new InMemoryPaymentLinkRepository(), NOW);
         links.create(TENANT, PROJECT, SESSION, Duration.ofMinutes(5), "create-link-2");
@@ -64,17 +116,17 @@ final class DurablePaymentLinkServiceTest {
 
         try (var executor = Executors.newFixedThreadPool(8)) {
             var work = java.util.stream.IntStream.range(0, 32)
-                    .<Callable<Boolean>>mapToObj(ignored -> () -> {
+                    .<Callable<Redemption>>mapToObj(ignored -> () -> {
                         try {
                             links.redeem(link.token());
-                            return true;
+                            return Redemption.SUCCEEDED;
                         } catch (SecurityException rejected) {
-                            return false;
+                            return Redemption.REJECTED;
                         }
                     }).toList();
             long winners = executor.invokeAll(work).stream().filter(future -> {
                 try {
-                    return future.get();
+                    return future.get() == Redemption.SUCCEEDED;
                 } catch (Exception failure) {
                     throw new AssertionError(failure);
                 }
@@ -88,6 +140,10 @@ final class DurablePaymentLinkServiceTest {
         DurablePaymentLinkService afterExpiry = service(repositoryFrom(shortLink),
                 NOW.plusSeconds(2));
         assertThrows(SecurityException.class, () -> afterExpiry.redeem(shortLink.token()));
+    }
+
+    private enum Redemption {
+        SUCCEEDED, REJECTED
     }
 
     @Test

@@ -12,6 +12,18 @@ public interface PaymentLinkSigner {
 
     Signature sign(byte[] canonicalPayload);
 
+    /** Signs with the exact persisted version, if that version still permits signing. */
+    default Signature signWithVersion(String keyVersion, byte[] canonicalPayload) {
+        if (keyVersion == null || !keyVersion.equals(activeKeyVersion())) {
+            throw new IllegalStateException("requested payment-link signing key version is unavailable");
+        }
+        Signature result = sign(canonicalPayload);
+        if (!keyVersion.equals(result.keyVersion())) {
+            throw new IllegalStateException("payment-link signer returned a different key version");
+        }
+        return result;
+    }
+
     /** Current enabled KMS MAC-key version. Signatures must be deterministic MAC values. */
     String activeKeyVersion();
 
