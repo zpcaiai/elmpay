@@ -15,6 +15,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import javax.sql.DataSource;
@@ -31,6 +32,11 @@ final class DatabaseMigratorTest {
     @Test
     void installsAdminDispatchTriggerAndEnforcesAttemptCounters() throws Exception {
         withMigrationDatabase((target, admin) -> assertAdminDispatchTrigger(target));
+    }
+
+    @Test
+    void upgradesAdminQueueConstraintsOnlyAfterRuntimeSessionsDrain() throws Exception {
+        withMigrationDatabase((target, admin) -> assertAdminQueueUpgrade(target));
     }
 
     @ParameterizedTest
@@ -72,21 +78,24 @@ final class DatabaseMigratorTest {
                 Statement provision = cluster.createStatement()) {
             provision.setQueryTimeout(30);
             provision.execute("SELECT pg_advisory_lock(1163158352, 22)");
-            provision.execute("CREATE ROLE elmpay_migrator LOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS");
+            var createdRoles = new ArrayList<String>();
             try {
-                provision.execute("CREATE ROLE elmpay_edge_gateway LOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS");
+                for (String role : List.of("elmpay_migrator", "elmpay_edge_gateway", "elmpay_worker",
+                        "elmpay_risk_engine", "elmpay_webhook_processor", "elmpay_admin_web",
+                        "elmpay_partition_precreator", "elmpay_archive_verifier", "elmpay_partition_detacher")) {
+                    provision.execute("CREATE ROLE " + role + " LOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS");
+                    createdRoles.add(role);
+                }
+                provision.execute("CREATE DATABASE " + database + " OWNER elmpay_migrator");
                 try {
-                    provision.execute("CREATE DATABASE " + database + " OWNER elmpay_migrator");
-                    try {
-                        testCase.run(target, admin);
-                    } finally {
-                        provision.execute("DROP DATABASE " + database);
-                    }
+                    testCase.run(target, admin);
                 } finally {
-                    provision.execute("DROP ROLE elmpay_edge_gateway");
+                    provision.execute("DROP DATABASE " + database);
                 }
             } finally {
-                provision.execute("DROP ROLE elmpay_migrator");
+                for (String role : createdRoles.reversed()) {
+                    provision.execute("DROP ROLE " + role);
+                }
             }
         }
     }
@@ -299,6 +308,46 @@ final class DatabaseMigratorTest {
                     """));
             assertEquals("55000", assertThrows(SQLException.class,
                     () -> sql.executeUpdate("DELETE FROM public.admin_action_dispatch")).getSQLState());
+        }
+    }
+
+    private static void assertAdminQueueUpgrade(String target) throws Exception {
+        String version = "db/migration/V103__admin_queue_runtime_role_hardening.sql";
+        try (Connection owner = DriverManager.getConnection(target, "elmpay_migrator", "");
+                Statement sql = owner.createStatement()) {
+            sql.execute("""
+                    CREATE TABLE public.elmpay_schema_history (
+                        version text PRIMARY KEY, checksum char(64) NOT NULL, installed_at timestamptz NOT NULL
+                    )
+                    """);
+            owner.setAutoCommit(false);
+            List<String> resources = DatabaseMigrator.migrationResources();
+            int cutoff = resources.indexOf(version);
+            assertTrue(cutoff > 0);
+            for (String resource : resources.subList(0, cutoff)) {
+                applyMigration(owner, resource);
+            }
+            owner.commit();
+            try (Connection worker = DriverManager.getConnection(target, "elmpay_worker", "");
+                    Statement runtime = worker.createStatement()) {
+                assertEquals("elmpay_worker", scalar(runtime, "SELECT session_user"));
+                SQLException blocked = assertThrows(SQLException.class, () -> applyMigration(owner, version));
+                assertEquals("55000", blocked.getSQLState());
+                assertTrue(blocked.getMessage().contains("requires drained edge/risk/worker database sessions"));
+                owner.rollback();
+            }
+            applyMigration(owner, version);
+            assertEquals("27a6ef2b15ba0a1a3a2e3b225445fb5a90ec3b3a0835328aa43d42f522a3455d",
+                    scalar(sql, "SELECT checksum FROM public.elmpay_schema_history WHERE version='" + version + "'"));
+            assertEquals("2", scalar(sql, """
+                    SELECT count(*) FROM pg_constraint
+                     WHERE convalidated AND cardinality(conkey)=11 AND (
+                         (conrelid='public.admin_domain_command'::regclass AND contype='u'
+                           AND conname='admin_domain_command_exact_receipt_binding_key')
+                         OR (conrelid='public.admin_action_effect_receipt'::regclass AND contype='f'
+                           AND conname='admin_action_effect_receipt_exact_command_fk'))
+                    """));
+            owner.commit();
         }
     }
 

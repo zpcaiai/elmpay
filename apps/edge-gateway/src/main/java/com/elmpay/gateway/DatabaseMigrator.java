@@ -85,6 +85,12 @@ public final class DatabaseMigrator {
             "1218da6ee6875e45600c8d8a46bc02e082853fe169fc06c761ddbfbd11a3b7c1";
     private static final String ATTEMPT_LEASE_BACKFILL_SHA =
             "9ce076e2ffba226c93816ccfa39856ad657f047622bd71f4a351d186b436ea2c";
+    private static final String ADMIN_QUEUE = "db/migration/V103__admin_queue_runtime_role_hardening.sql";
+    private static final String LEGACY_ADMIN_QUEUE_SHA =
+            "27a6ef2b15ba0a1a3a2e3b225445fb5a90ec3b3a0835328aa43d42f522a3455d";
+    private static final Set<String> LEGACY_ADMIN_QUEUE_CATALOG_COMMANDS = Set.of(
+            "05b7d097bfa227b35c49c5a80371a0a2030656c89b35336b492be3e493f41139",
+            "1d8de15b8bb54145434f32039187b3c5077ae30ebc402adf3aa749dff7838d56");
     private static final List<String> MIGRATIONS = List.of(
             "db/migration/V032__payment_runtime.sql",
             "db/migration/V032_1__payment_intent_empty_tenant_rls.sql",
@@ -128,7 +134,7 @@ public final class DatabaseMigrator {
             "db/migration/V087_1__admin_action_effects.sql",
             "db/migration/V102__risk_engine_runtime.sql",
             "db/migration/V087_2__admin_rollout_effects.sql",
-            "db/migration/V103__admin_queue_runtime_role_hardening.sql",
+            ADMIN_QUEUE,
             "db/migration/V104__reconciliation_scheduler_hardening.sql",
             "db/migration/V100__provider_call_circuit.sql",
             "db/migration/V105__provider_tenant_binding_hardening.sql",
@@ -245,6 +251,10 @@ public final class DatabaseMigrator {
         if (freshRefundRuntime && !LEGACY_REFUND_RUNTIME_SHA.equals(checksum)) {
             throw new IllegalStateException("historical refund runtime migration has changed");
         }
+        boolean freshAdminQueue = ADMIN_QUEUE.equals(resource);
+        if (freshAdminQueue && !LEGACY_ADMIN_QUEUE_SHA.equals(checksum)) {
+            throw new IllegalStateException("historical admin queue migration has changed");
+        }
         List<String> commands = SqlScripts.split(script);
         TenantBackfill tenantBackfill = switch (resource) {
             case EVENT_REVISION -> discoverBackfillTenants(connection, resource, checksum,
@@ -272,6 +282,10 @@ public final class DatabaseMigrator {
                     statement.execute(read(ADMIN_DISPATCH_GUARD));
                 } else if (freshRefundRuntime && REFUND_PAYMENT_FK_SHA.equals(sha256(sql))) {
                     validateLegacyRefundReferences(statement, sql);
+                } else if (freshAdminQueue && LEGACY_ADMIN_QUEUE_CATALOG_COMMANDS.contains(sha256(sql))) {
+                    // The exact historical catalog blocks used a reserved keyword as an alias.
+                    statement.execute(sql.replace("pg_constraint constraint", "pg_constraint AS catalog_constraint")
+                            .replace("constraint.", "catalog_constraint."));
                 } else {
                     statement.execute(freshEventDelivery && LEGACY_OUTBOX_BACKFILL_SHA.equals(sha256(sql))
                             ? SCOPED_OUTBOX_BACKFILL : sql);
