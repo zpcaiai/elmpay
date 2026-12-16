@@ -200,6 +200,10 @@ public final class DataSourceWebhookOutbox implements WebhookDeliveryService.Out
                 statement.setString(8, projectId);
                 statement.setString(9, endpointId);
                 int changed = statement.executeUpdate();
+                if (changed == 0) {
+                    // A separate statement can observe the committed winner of a concurrent insert.
+                    requireMatchingReplay(connection, tenantId, projectId, endpointId, eventId, eventType, payload);
+                }
                 connection.commit();
                 return changed == 1;
             } catch (SQLException | RuntimeException exception) {
@@ -208,6 +212,30 @@ public final class DataSourceWebhookOutbox implements WebhookDeliveryService.Out
             }
         } catch (SQLException exception) {
             throw new IllegalStateException("unable to enqueue webhook delivery", exception);
+        }
+    }
+
+    private static void requireMatchingReplay(Connection connection, String tenantId, String projectId,
+            String endpointId, String eventId, String eventType, byte[] payload) throws SQLException {
+        String sql = """
+                SELECT 1
+                  FROM webhook_delivery_outbox o
+                  JOIN webhook_endpoint e ON e.tenant_id=o.tenant_id AND e.endpoint_id=o.endpoint_id
+                 WHERE e.tenant_id=? AND e.project_id=? AND e.endpoint_id=? AND e.status='ACTIVE'
+                   AND o.event_id=? AND (o.project_id<>e.project_id OR o.event_type<>? OR o.payload<>?)
+                """;
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, tenantId);
+            statement.setString(2, projectId);
+            statement.setString(3, endpointId);
+            statement.setString(4, eventId);
+            statement.setString(5, eventType);
+            statement.setBytes(6, payload);
+            try (ResultSet rows = statement.executeQuery()) {
+                if (rows.next()) {
+                    throw new IllegalStateException("webhook event replay differs from stored delivery");
+                }
+            }
         }
     }
 

@@ -39,6 +39,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -118,6 +119,63 @@ final class WebhookRecoveryPostgresIT {
                 "payment.succeeded", payload, NOW));
         assertFalse(outbox.enqueue(fixture.tenant(), "project_one", "endpoint_one", "event_two",
                 "payment.succeeded", payload, NOW));
+        assertEquals("2", query(fixture, "SELECT count(*) FROM webhook_delivery_outbox"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void conflictingWebhookReplayDoesNotOverwriteOriginal(boolean changedType) throws Exception {
+        Fixture fixture = fixture();
+        var fanout = new DataSourceWebhookOutbox(new RealDatabase(FANOUT));
+        byte[] payload = "{\"payment\":1}".getBytes(StandardCharsets.UTF_8);
+        assertTrue(fanout.enqueue(fixture.tenant(), "project_one", "endpoint_one", "event_two",
+                "payment.succeeded", payload, NOW));
+        assertFalse(fanout.enqueue(fixture.tenant(), "project_one", "endpoint_one", "event_two",
+                "payment.succeeded", payload, NOW.plusSeconds(1)));
+        String replayType = changedType ? "payment.failed" : "payment.succeeded";
+        byte[] replayPayload = changedType ? payload : "{\"payment\":2}".getBytes(StandardCharsets.UTF_8);
+        var conflict = assertThrows(IllegalStateException.class, () -> fanout.enqueue(fixture.tenant(),
+                "project_one", "endpoint_one", "event_two", replayType, replayPayload, NOW.plusSeconds(2)));
+        assertEquals("webhook event replay differs from stored delivery", conflict.getMessage());
+        assertEquals("payment.succeeded:" + HexFormat.of().formatHex(payload), query(fixture, """
+                SELECT event_type || ':' || encode(payload, 'hex')
+                FROM webhook_delivery_outbox WHERE event_id='event_two'
+                """));
+        assertEquals("2", query(fixture, "SELECT count(*) FROM webhook_delivery_outbox"));
+    }
+
+    @Test
+    void concurrentDifferentPayloadsForOneWebhookEventCommitOnlyTheWinner() throws Exception {
+        Fixture fixture = fixture();
+        var fanout = new DataSourceWebhookOutbox(new RealDatabase(FANOUT));
+        List<String> payloads = List.of("{\"payment\":1}", "{\"payment\":2}");
+        var start = new CountDownLatch(1);
+        String winner = null;
+        int conflicts = 0;
+        try (var threads = Executors.newFixedThreadPool(payloads.size())) {
+            var futures = payloads.stream().map(payload -> threads.submit(() -> {
+                assertTrue(start.await(10, TimeUnit.SECONDS));
+                return fanout.enqueue(fixture.tenant(), "project_one", "endpoint_one", "event_race",
+                        "payment.succeeded", payload.getBytes(StandardCharsets.UTF_8), NOW);
+            })).toList();
+            start.countDown();
+            for (int index = 0; index < futures.size(); index++) {
+                try {
+                    assertTrue(futures.get(index).get(10, TimeUnit.SECONDS));
+                    assertNull(winner);
+                    winner = payloads.get(index);
+                } catch (ExecutionException failure) {
+                    assertEquals(IllegalStateException.class, failure.getCause().getClass());
+                    assertEquals("webhook event replay differs from stored delivery", failure.getCause().getMessage());
+                    conflicts++;
+                }
+            }
+        }
+        assertEquals(1, conflicts);
+        assertEquals(winner, query(fixture, """
+                SELECT convert_from(payload, 'UTF8')
+                FROM webhook_delivery_outbox WHERE event_id='event_race'
+                """));
         assertEquals("2", query(fixture, "SELECT count(*) FROM webhook_delivery_outbox"));
     }
 
