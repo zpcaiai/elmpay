@@ -75,8 +75,14 @@ public final class DatabaseMigrator {
             "446a32f84d779344d045f3624b47f0a4d3201044bd027a01bc9e21b0ad1106a2";
     private static final String ADMIN_DISPATCH_GUARD =
             "db/compat/V018_019__admin_dispatch_transition_guard.sql";
+    private static final String REFUND_RUNTIME = "db/migration/V034__durable_refund_runtime.sql";
+    private static final String LEGACY_REFUND_RUNTIME_SHA =
+            "d0c4701c129e859a27996b2b9a4cd8827b9c6e858edfa1c17caa0a58a0490834";
+    private static final String REFUND_PAYMENT_FK_SHA =
+            "59346866abd1ddc49602f7ba808af46cccfea34182509874739c4cb334615b77";
     private static final List<String> MIGRATIONS = List.of(
             "db/migration/V032__payment_runtime.sql",
+            "db/migration/V032_1__payment_intent_empty_tenant_rls.sql",
             EVENT_DELIVERY,
             EVENT_REVISION,
             "db/migration/V013__tenant_partition_archive.sql",
@@ -88,7 +94,7 @@ public final class DatabaseMigrator {
             "db/migration/V101__tenant_authority_evidence.sql",
             ADMIN_WEB,
             "db/migration/V033__payment_action_receipts.sql",
-            "db/migration/V034__durable_refund_runtime.sql",
+            REFUND_RUNTIME,
             "db/migration/V035__payment_intent_metadata.sql",
             "db/migration/V036__payment_attempt_close.sql",
             "db/migration/V036_1__payment_attempt_leases.sql",
@@ -230,6 +236,10 @@ public final class DatabaseMigrator {
         if (freshAdminWeb && !LEGACY_ADMIN_WEB_SHA.equals(checksum)) {
             throw new IllegalStateException("historical admin web migration has changed");
         }
+        boolean freshRefundRuntime = REFUND_RUNTIME.equals(resource);
+        if (freshRefundRuntime && !LEGACY_REFUND_RUNTIME_SHA.equals(checksum)) {
+            throw new IllegalStateException("historical refund runtime migration has changed");
+        }
         List<String> commands = SqlScripts.split(script);
         EventRevisionBackfill eventRevision = EVENT_REVISION.equals(resource)
                 ? discoverEventRevisionTenants(connection, checksum, commands) : null;
@@ -248,6 +258,8 @@ public final class DatabaseMigrator {
                     }
                 } else if (freshAdminWeb && LEGACY_ADMIN_DISPATCH_GUARD_SHA.equals(sha256(sql))) {
                     statement.execute(read(ADMIN_DISPATCH_GUARD));
+                } else if (freshRefundRuntime && REFUND_PAYMENT_FK_SHA.equals(sha256(sql))) {
+                    validateLegacyRefundReferences(statement, sql);
                 } else {
                     statement.execute(freshEventDelivery && LEGACY_OUTBOX_BACKFILL_SHA.equals(sha256(sql))
                             ? SCOPED_OUTBOX_BACKFILL : sql);
@@ -268,6 +280,22 @@ public final class DatabaseMigrator {
     }
 
     private record EventRevisionBackfill(String previousTenant, List<String> tenants) { }
+
+    private static void validateLegacyRefundReferences(Statement statement, String foreignKey) throws SQLException {
+        // FK validation must see both sides, including older rows hidden by the session's RLS scope.
+        // Keep the temporary read policies in the same transaction as the validated constraint.
+        statement.execute("""
+                CREATE POLICY elmpay_v034_fk_validation ON public.refund
+                  FOR SELECT TO CURRENT_USER USING (tenant_id IS NOT NULL)
+                """);
+        statement.execute("""
+                CREATE POLICY elmpay_v034_fk_validation ON public.payment_intent
+                  FOR SELECT TO CURRENT_USER USING (tenant_id IS NOT NULL)
+                """);
+        statement.execute(foreignKey);
+        statement.execute("DROP POLICY elmpay_v034_fk_validation ON public.payment_intent");
+        statement.execute("DROP POLICY elmpay_v034_fk_validation ON public.refund");
+    }
 
     private static EventRevisionBackfill discoverEventRevisionTenants(Connection connection, String checksum,
             List<String> commands) throws SQLException {

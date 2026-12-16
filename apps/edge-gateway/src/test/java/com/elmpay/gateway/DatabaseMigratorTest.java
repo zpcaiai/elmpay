@@ -34,6 +34,12 @@ final class DatabaseMigratorTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"empty", "same tenant", "foreign tenant"})
+    void validatesRefundReferencesWithNoSessionTenant(String fixture) throws Exception {
+        withMigrationDatabase((target, admin) -> assertRefundReferences(target, fixture));
+    }
+
+    @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void backfillsOutboxDeliveryUnderForcedRls(boolean populated) throws Exception {
         withMigrationDatabase((target, admin) -> assertOutboxBackfill(target, populated));
@@ -309,6 +315,99 @@ final class DatabaseMigratorTest {
                 VALUES ('%s', 'ledger', '%s', '30000000-0000-0000-0000-000000000001',
                         repeat('a', 64), 'processed', 1, 1, now(), now(), now())
                 """.formatted(tenant, event));
+    }
+
+    private static void assertRefundReferences(String target, String fixture) throws Exception {
+        String tenantA = "10000000-0000-0000-0000-000000000001";
+        String tenantB = "10000000-0000-0000-0000-000000000002";
+        String payment = "20000000-0000-0000-0000-000000000001";
+        String refund = "30000000-0000-0000-0000-000000000001";
+        String policy = "db/migration/V032_1__payment_intent_empty_tenant_rls.sql";
+        String version = "db/migration/V034__durable_refund_runtime.sql";
+        try (Connection owner = DriverManager.getConnection(target, "elmpay_migrator", "");
+                Statement sql = owner.createStatement()) {
+            sql.execute("""
+                    CREATE TABLE public.elmpay_schema_history (
+                        version text PRIMARY KEY, checksum char(64) NOT NULL, installed_at timestamptz NOT NULL
+                    )
+                    """);
+            owner.setAutoCommit(false);
+            applyMigration(owner, "db/migration/V032__payment_runtime.sql");
+            if (!fixture.equals("empty")) {
+                sql.execute("SET LOCAL app.tenant_id = '" + tenantA + "'");
+                sql.execute("""
+                        INSERT INTO public.payment_intent
+                        (id, tenant_id, project_id, merchant_id, external_reference, amount_minor, currency,
+                         state, allowed_methods, confirmation_mode, region, idempotency_key,
+                         expires_at, created_at, updated_at)
+                        VALUES ('%s', '%s', gen_random_uuid(), gen_random_uuid(), 'legacy-payment', 900,
+                                'USD', 'created', ARRAY['card'], 'automatic', 'test', 'payment-key',
+                                now() + interval '1 hour', now(), now())
+                        """.formatted(payment, tenantA));
+                sql.execute(SqlScripts.split(resource(version)).getFirst());
+                insertRefund(sql, refund, fixture.equals("same tenant") ? tenantA : tenantB, payment);
+                sql.execute("ALTER TABLE public.refund ENABLE ROW LEVEL SECURITY");
+                sql.execute("ALTER TABLE public.refund FORCE ROW LEVEL SECURITY");
+                sql.execute("""
+                        CREATE POLICY refund_tenant_policy ON public.refund
+                          USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
+                        """);
+            }
+            if (DatabaseMigrator.migrationResources().contains(policy)) {
+                applyMigration(owner, policy);
+            }
+            owner.commit();
+            if (!fixture.equals("empty")) {
+                sql.execute("SET LOCAL app.tenant_id = ''");
+            }
+            if (fixture.equals("foreign tenant")) {
+                assertEquals("23503", assertThrows(SQLException.class,
+                        () -> applyMigration(owner, version)).getSQLState());
+                owner.rollback();
+                sql.execute("SET LOCAL app.tenant_id = '" + tenantB + "'");
+                assertEquals("1", scalar(sql, "SELECT count(*) FROM public.refund"));
+                assertEquals("0", scalar(sql, """
+                        SELECT count(*) FROM pg_policies WHERE policyname='elmpay_v034_fk_validation'
+                        """));
+                return;
+            }
+            applyMigration(owner, version);
+            assertEquals("true", scalar(sql, """
+                    SELECT convalidated::text FROM pg_constraint
+                    WHERE conrelid='public.refund'::regclass AND conname='refund_payment_tenant_fk'
+                    """));
+            assertEquals("0", scalar(sql, "SELECT count(*) FROM public.payment_intent"));
+            assertEquals("0", scalar(sql, """
+                    SELECT count(*) FROM pg_policies WHERE policyname='elmpay_v034_fk_validation'
+                    """));
+            assertEquals("true", scalar(sql, """
+                    SELECT relforcerowsecurity::text FROM pg_class
+                    WHERE oid='public.payment_intent'::regclass
+                    """));
+            owner.commit();
+            owner.setAutoCommit(true);
+            sql.execute("SET app.tenant_id = '" + tenantB + "'");
+            assertEquals("0", scalar(sql, "SELECT count(*) FROM public.payment_intent"));
+            if (fixture.equals("same tenant")) {
+                assertEquals("23503", assertThrows(SQLException.class,
+                        () -> insertRefund(sql, "30000000-0000-0000-0000-000000000002", tenantB, payment))
+                        .getSQLState());
+                sql.execute("SET app.tenant_id = '" + tenantA + "'");
+                assertEquals("1", scalar(sql, "SELECT count(*) FROM public.payment_intent"));
+                assertEquals("1", scalar(sql, "SELECT count(*) FROM public.refund"));
+            }
+        }
+    }
+
+    private static void insertRefund(Statement sql, String refund, String tenant, String payment)
+            throws SQLException {
+        sql.execute("""
+                INSERT INTO public.refund
+                (id, tenant_id, payment_intent_id, amount_minor, currency, reason, state, idempotency_key,
+                 created_at, updated_at)
+                VALUES ('%s', '%s', '%s', 100, 'USD', 'customer_request', 'requested', 'refund-key',
+                        now(), now())
+                """.formatted(refund, tenant, payment));
     }
 
     private static void assertHistoryTableGuard(String target, String admin) throws Exception {
@@ -858,6 +957,7 @@ final class DatabaseMigratorTest {
         assertEquals(resources.size(), resources.stream().distinct().count());
         assertEquals(List.of(
                 "db/migration/V032__payment_runtime.sql",
+                "db/migration/V032_1__payment_intent_empty_tenant_rls.sql",
                 "db/migration/V012__event_delivery_runtime.sql",
                 "db/migration/V012_1__event_envelope_revision.sql",
                 "db/migration/V013__tenant_partition_archive.sql",
