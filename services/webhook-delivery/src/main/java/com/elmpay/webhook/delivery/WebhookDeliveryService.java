@@ -368,6 +368,15 @@ public final class WebhookDeliveryService {
         InetAddress[] resolve(String host) throws UnknownHostException;
     }
 
+    private static final class EndpointDnsLookupException extends SecurityException {
+        @java.io.Serial
+        private static final long serialVersionUID = 1L;
+
+        private EndpointDnsLookupException(UnknownHostException cause) {
+            super("webhook endpoint DNS resolution failed", cause);
+        }
+    }
+
     public interface Outbox {
         Optional<Delivery> claim(String tenantId, Instant now, Instant leaseUntil);
 
@@ -501,7 +510,7 @@ public final class WebhookDeliveryService {
             try {
                 addresses = resolver.resolve(host);
             } catch (UnknownHostException exception) {
-                throw new SecurityException("webhook endpoint DNS resolution failed", exception);
+                throw new EndpointDnsLookupException(exception);
             }
             if (addresses == null || addresses.length == 0) {
                 throw new SecurityException("webhook endpoint resolved to no addresses");
@@ -651,6 +660,8 @@ public final class WebhookDeliveryService {
             }
             return retryOrDeadLetter(delivery, response.statusCode(), "HTTP_RETRYABLE", completedAt,
                     retryAfter(response, completedAt));
+        } catch (EndpointDnsLookupException exception) {
+            return retryOrDeadLetter(delivery, 0, "DNS_RESOLUTION_FAILED", clock.instant(), Duration.ZERO);
         } catch (SecurityException exception) {
             outbox.deadLetter(delivery, 0, "SECURITY_POLICY", clock.instant());
             return Outcome.DEAD_LETTERED;

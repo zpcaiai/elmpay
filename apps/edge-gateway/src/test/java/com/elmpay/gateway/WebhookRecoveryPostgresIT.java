@@ -15,6 +15,7 @@ import java.io.PrintWriter;
 import java.lang.reflect.InvocationTargetException;
 import java.net.InetAddress;
 import java.net.URI;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -565,6 +566,62 @@ final class WebhookRecoveryPostgresIT {
                     SELECT final_error_code FROM webhook_delivery_dead_letter
                     WHERE event_id='event_one'
                     """));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true, false", "true, true", "false, false"})
+    void retriesDnsLookupFailuresWithoutRetryingUnsafeAddresses(boolean lookupFailed, boolean finalAttempt)
+            throws Exception {
+        Fixture fixture = fixture();
+        if (finalAttempt) {
+            try (Connection connection = tenant(fixture); Statement sql = connection.createStatement()) {
+                assertEquals(1, sql.executeUpdate("UPDATE webhook_endpoint SET max_attempts=1"));
+                connection.commit();
+            }
+        }
+        var outbox = new DataSourceWebhookOutbox(new RealDatabase(WORKER));
+        Instant startedAt = NOW.plusSeconds(2).truncatedTo(ChronoUnit.SECONDS);
+        Instant completedAt = startedAt.plusSeconds(4);
+        var time = new AtomicReference<>(startedAt);
+        InstantSource source = time::get;
+        var endpoints = new WebhookDeliveryService.EndpointPolicy(Set.of("example.com"), host -> {
+            time.set(completedAt);
+            if (lookupFailed) {
+                throw new UnknownHostException("fixture DNS lookup failure");
+            }
+            return new InetAddress[] {InetAddress.getLoopbackAddress()};
+        });
+        boolean retry = lookupFailed && !finalAttempt;
+        String error = lookupFailed ? "DNS_RESOLUTION_FAILED" : "SECURITY_POLICY";
+        try (var key = new WebhookDeliveryService.SigningKey("project_one", "key_one",
+                    new byte[32], startedAt.minusSeconds(30), completedAt.plusSeconds(30));
+                var ring = new WebhookDeliveryService.RotatingKeyRing(List.of(key))) {
+            var delivery = new WebhookDeliveryService(fixture.tenant(), outbox, request -> {
+                throw new AssertionError("transport must not run without an approved DNS result");
+            }, endpoints, ring, Duration.ofSeconds(10), Duration.ofSeconds(30),
+                    Duration.ofSeconds(5), Duration.ofMinutes(1), source.withZone(ZoneOffset.UTC));
+            assertEquals(retry ? WebhookDeliveryService.Outcome.RETRY_SCHEDULED
+                    : WebhookDeliveryService.Outcome.DEAD_LETTERED, delivery.deliverNext());
+        }
+        try (Connection connection = tenant(fixture); Statement sql = connection.createStatement();
+                ResultSet row = sql.executeQuery("""
+                        SELECT state, last_error_code, updated_at, next_attempt_at, attempt_count
+                        FROM webhook_delivery_outbox
+                        """)) {
+            assertTrue(row.next());
+            assertEquals(retry ? "RETRY" : "DEAD", row.getString("state"));
+            assertEquals(error, row.getString("last_error_code"));
+            assertEquals(completedAt, row.getTimestamp("updated_at").toInstant());
+            assertEquals(1, row.getInt("attempt_count"));
+            if (retry) {
+                assertEquals(completedAt.plusSeconds(5), row.getTimestamp("next_attempt_at").toInstant());
+            }
+        }
+        if (retry) {
+            assertEquals("0", query(fixture, "SELECT count(*) FROM webhook_delivery_dead_letter"));
+        } else {
+            assertEquals(error, query(fixture, "SELECT final_error_code FROM webhook_delivery_dead_letter"));
         }
     }
 
