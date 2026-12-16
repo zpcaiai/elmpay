@@ -28,6 +28,11 @@ final class DatabaseMigratorTest {
         withMigrationDatabase(DatabaseMigratorTest::assertHistoryTableGuard);
     }
 
+    @Test
+    void installsAdminDispatchTriggerAndEnforcesAttemptCounters() throws Exception {
+        withMigrationDatabase((target, admin) -> assertAdminDispatchTrigger(target));
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void backfillsOutboxDeliveryUnderForcedRls(boolean populated) throws Exception {
@@ -220,6 +225,68 @@ final class DatabaseMigratorTest {
             assertEquals("804e6063891910b48daf9211ade8231345a846ffe58a25aacbb29e10469fd683",
                     scalar(sql, "SELECT checksum FROM public.elmpay_schema_history WHERE version='" + revision + "'"));
             owner.commit();
+        }
+    }
+
+    private static void assertAdminDispatchTrigger(String target) throws Exception {
+        String version = "V018_019__admin_web_runtime.sql";
+        try (Connection owner = DriverManager.getConnection(target, "elmpay_migrator", "");
+                Statement sql = owner.createStatement()) {
+            sql.execute("""
+                    CREATE TABLE public.elmpay_schema_history (
+                        version text PRIMARY KEY, checksum char(64) NOT NULL, installed_at timestamptz NOT NULL
+                    )
+                    """);
+            owner.setAutoCommit(false);
+            applyMigration(owner, version);
+            owner.commit();
+            owner.setAutoCommit(true);
+            assertEquals("a28ddb0ab4544c71a75d1869b6eb98377569d5fa759e37e75d827587544deb6b",
+                    scalar(sql, "SELECT checksum FROM public.elmpay_schema_history WHERE version='" + version + "'"));
+            assertEquals("true", scalar(sql, """
+                    SELECT relforcerowsecurity::text FROM pg_class
+                    WHERE oid='public.admin_action_dispatch'::regclass
+                    """));
+            sql.execute("SET elmpay.tenant_id = '10000000-0000-0000-0000-000000000001'");
+            sql.execute("""
+                    INSERT INTO public.admin_approval
+                    (approval_id, tenant_id, project_id, kind, operation_code, target_id, proposal_digest,
+                     permission, resource_type, proposer_id, reason_code, ticket_digest, request_key_digest,
+                     policy_digest, status, version, created_at, expires_at)
+                    VALUES ('20000000-0000-0000-0000-000000000001', current_setting('elmpay.tenant_id')::uuid,
+                            '30000000-0000-0000-0000-000000000001', 'CASE_CLOSE', 'CASE_CLOSE', 'case_one',
+                            repeat('a',64), 'risk_decision.override', 'risk_decision', 'proposer', 'APPROVAL',
+                            repeat('b',64), repeat('c',64), repeat('d',64), 'PENDING', 1, now(),
+                            now() + interval '5 minutes')
+                    """);
+            sql.execute("""
+                    INSERT INTO public.admin_action_dispatch
+                    (dispatch_id, tenant_id, project_id, approval_id, kind, operation_code, target_id,
+                     proposal_digest, policy_digest, approval_version, proposer_digest, approver_digest,
+                     idempotency_key, state, next_attempt_at, approval_expires_at, created_at, updated_at)
+                    SELECT approval_id, tenant_id, project_id, approval_id, kind, operation_code, target_id,
+                           proposal_digest, policy_digest, 2, repeat('e',64), repeat('f',64), repeat('0',64),
+                           'PENDING', now(), expires_at, now(), now()
+                    FROM public.admin_approval
+                    """);
+            String attemptedClaim = """
+                    UPDATE public.admin_action_dispatch SET state='DISPATCHING', next_attempt_at=NULL,
+                      lease_owner='worker', lease_until=now() + interval '1 minute', fencing_token=1
+                    """;
+            assertEquals("55000", assertThrows(SQLException.class, () -> sql.executeUpdate(attemptedClaim)).getSQLState());
+            assertEquals(1, sql.executeUpdate(attemptedClaim + ", attempts=1"));
+            assertEquals("55000", assertThrows(SQLException.class, () -> sql.executeUpdate("""
+                    UPDATE public.admin_action_dispatch SET fencing_token=2, attempts=2
+                    """)).getSQLState());
+            assertEquals(1, sql.executeUpdate("""
+                    UPDATE public.admin_action_dispatch SET fencing_token=2, receipt_poll_attempts=1
+                    """));
+            assertEquals("DISPATCHING:1:1:2", scalar(sql, """
+                    SELECT state || ':' || attempts || ':' || receipt_poll_attempts || ':' || fencing_token
+                    FROM public.admin_action_dispatch
+                    """));
+            assertEquals("55000", assertThrows(SQLException.class,
+                    () -> sql.executeUpdate("DELETE FROM public.admin_action_dispatch")).getSQLState());
         }
     }
 

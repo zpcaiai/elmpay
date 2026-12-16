@@ -68,6 +68,13 @@ public final class DatabaseMigrator {
             "8a89bad1bf52e1590571a293a8b22d9eb6a46bbceea8e365818246316fe0e212";
     private static final String LEGACY_WEBHOOK_LOOKUP_DDL_SHA =
             "6a1bc474944afa79bfe3ddf3166ada0c7d29bade52abc9230fb764a5fad192d9";
+    private static final String ADMIN_WEB = "V018_019__admin_web_runtime.sql";
+    private static final String LEGACY_ADMIN_WEB_SHA =
+            "a28ddb0ab4544c71a75d1869b6eb98377569d5fa759e37e75d827587544deb6b";
+    private static final String LEGACY_ADMIN_DISPATCH_GUARD_SHA =
+            "446a32f84d779344d045f3624b47f0a4d3201044bd027a01bc9e21b0ad1106a2";
+    private static final String ADMIN_DISPATCH_GUARD =
+            "db/compat/V018_019__admin_dispatch_transition_guard.sql";
     private static final List<String> MIGRATIONS = List.of(
             "db/migration/V032__payment_runtime.sql",
             EVENT_DELIVERY,
@@ -79,7 +86,7 @@ public final class DatabaseMigrator {
             "db/migration/V028__versioned_routing_policy.sql",
             "db/migration/V030__merchant_onboarding_workflow.sql",
             "db/migration/V101__tenant_authority_evidence.sql",
-            "V018_019__admin_web_runtime.sql",
+            ADMIN_WEB,
             "db/migration/V033__payment_action_receipts.sql",
             "db/migration/V034__durable_refund_runtime.sql",
             "db/migration/V035__payment_intent_metadata.sql",
@@ -219,6 +226,10 @@ public final class DatabaseMigrator {
         if (freshEventDelivery && !LEGACY_EVENT_DELIVERY_SHA.equals(checksum)) {
             throw new IllegalStateException("historical event delivery migration has changed");
         }
+        boolean freshAdminWeb = ADMIN_WEB.equals(resource);
+        if (freshAdminWeb && !LEGACY_ADMIN_WEB_SHA.equals(checksum)) {
+            throw new IllegalStateException("historical admin web migration has changed");
+        }
         List<String> commands = SqlScripts.split(script);
         EventRevisionBackfill eventRevision = EVENT_REVISION.equals(resource)
                 ? discoverEventRevisionTenants(connection, checksum, commands) : null;
@@ -235,6 +246,8 @@ public final class DatabaseMigrator {
                         setMigrationTenant(connection, tenant);
                         statement.execute(sql);
                     }
+                } else if (freshAdminWeb && LEGACY_ADMIN_DISPATCH_GUARD_SHA.equals(sha256(sql))) {
+                    statement.execute(read(ADMIN_DISPATCH_GUARD));
                 } else {
                     statement.execute(freshEventDelivery && LEGACY_OUTBOX_BACKFILL_SHA.equals(sha256(sql))
                             ? SCOPED_OUTBOX_BACKFILL : sql);
