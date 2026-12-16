@@ -41,6 +41,8 @@ public final class DatabaseMigrator {
             "db/migration/V037__provider_webhook_inbox.sql",
             "db/migration/V037_1__provider_webhook_processing.sql",
             "db/migration/V037_2__provider_webhook_processor_runtime.sql",
+            "db/migration/V037_3__provider_webhook_raw_body_retirement.sql",
+            "db/migration/V037_4__provider_webhook_canonical_amount.sql",
             "db/migration/V038__business_webhook_delivery.sql",
             "db/migration/V039__payment_timeline_read_model.sql",
             "db/migration/V054__apple_pay_lifecycle.sql",

@@ -7,17 +7,144 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
+import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
 
 final class DatabaseMigratorTest {
+    @Test
+    void registeredWebhookMigrationsSupportTheVerifiedIngressStoreOnPostgres() throws Exception {
+        String url = LoopbackPostgresTestCluster.jdbcUrl();
+        String admin = LoopbackPostgresTestCluster.adminUser();
+        String suffix = UUID.randomUUID().toString().replace("-", "");
+        String database = "p1_inbox_" + suffix;
+        String owner = "p1_inbox_owner_" + suffix;
+        String receiver = "p1_inbox_receiver_" + suffix;
+        String databaseUrl = url.substring(0, url.lastIndexOf('/') + 1) + database;
+        try (Connection cluster = DriverManager.getConnection(url, admin, "");
+                Statement provision = cluster.createStatement()) {
+            provision.execute("CREATE ROLE " + owner + " NOLOGIN NOSUPERUSER NOBYPASSRLS");
+            provision.execute("CREATE ROLE " + receiver + " NOLOGIN NOSUPERUSER NOBYPASSRLS");
+            provision.execute("CREATE DATABASE " + database + " OWNER " + owner);
+            try {
+                verifyWebhookInboxUpgrade(databaseUrl, admin, owner, receiver);
+            } finally {
+                provision.execute("DROP DATABASE " + database);
+            }
+        }
+    }
+
+    private static void verifyWebhookInboxUpgrade(String url, String admin, String owner,
+            String receiver) throws Exception {
+        String tenant = UUID.randomUUID().toString();
+        List<String> migrations = DatabaseMigrator.migrationResources().stream()
+                .filter(name -> name.startsWith("db/migration/V037")).toList();
+        try (Connection connection = DriverManager.getConnection(url, admin, "");
+                Statement sql = connection.createStatement()) {
+            sql.execute("SET search_path TO public");
+            // Provision the historical baseline in the disposable database. Its endpoint
+            // resolver is outside this test, which exercises the tenant-scoped inbox.
+            for (String command : SqlScripts.split(resource(migrations.getFirst()))) {
+                sql.execute(command);
+            }
+            sql.execute("ALTER TABLE provider_webhook_inbox OWNER TO " + owner);
+            sql.execute("SET ROLE " + owner);
+            sql.execute("SELECT set_config('app.tenant_id','" + tenant + "',false)");
+            sql.execute("""
+                    INSERT INTO provider_webhook_inbox
+                        (tenant_id, project_id, provider, merchant_account_id, provider_event_id,
+                         event_type, provider_payment_id, business_order_no, occurred_at, received_at,
+                         signature_key_id, raw_body_sha256, raw_body, canonical_payload, processing_status)
+                    VALUES (current_setting('app.tenant_id'), 'project_one', 'stripe', 'merchant_one',
+                            'legacy_event', 'payment.succeeded', 'payment_one', 'order_one', now(), now(),
+                            'key_one', repeat('a',64), decode('7b7d','hex'), decode('7b7d','hex'), 'PROCESSED')
+                    """);
+            connection.setAutoCommit(false);
+            var beforeUpgrade = connection.setSavepoint();
+            applyWebhookInboxUpgrade(sql, migrations);
+            connection.rollback(beforeUpgrade);
+            assertEquals("1", scalar(sql, """
+                    SELECT count(*) FROM provider_webhook_inbox WHERE raw_body = decode('7b7d','hex')
+                    """));
+            applyWebhookInboxUpgrade(sql, migrations);
+            sql.execute("GRANT USAGE ON SCHEMA public TO " + receiver);
+            sql.execute("GRANT SELECT, INSERT, UPDATE ON provider_webhook_inbox TO " + receiver);
+            connection.commit();
+
+            var pgSource = Class.forName("org.postgresql.ds.PGSimpleDataSource");
+            var receiveSource = pgSource.getConstructor().newInstance();
+            pgSource.getMethod("setURL", String.class).invoke(receiveSource,
+                    url + "?currentSchema=public&options=-c%20role%3D" + receiver);
+            pgSource.getMethod("setUser", String.class).invoke(receiveSource, admin);
+            try (var runtimeConnection = ((DataSource) receiveSource).getConnection();
+                    var runtime = runtimeConnection.createStatement()) {
+                assertEquals(receiver, scalar(runtime, "SELECT current_user"));
+                assertEquals("0", scalar(runtime, "SELECT count(*) FROM provider_webhook_inbox"));
+            }
+            assertEquals(true, storeVerifiedWebhook((DataSource) receiveSource, tenant));
+            assertEquals(false, storeVerifiedWebhook((DataSource) receiveSource, tenant));
+            assertEquals("9007199254740993:USD:provider-webhook-effect.v1", scalar(sql, """
+                    SELECT amount_minor || ':' || currency || ':' || canonical_schema
+                    FROM provider_webhook_inbox WHERE provider_event_id='event_new'
+                    """));
+            assertEquals("PROCESSED:" + "a".repeat(64), scalar(sql, """
+                    SELECT processing_status || ':' || raw_body_sha256 FROM provider_webhook_inbox
+                    WHERE provider_event_id='legacy_event'
+                      AND amount_minor IS NULL AND currency IS NULL AND canonical_schema IS NULL
+                    """));
+            assertEquals("0", scalar(sql, """
+                    SELECT count(*) FROM information_schema.columns
+                    WHERE table_schema=current_schema() AND table_name='provider_webhook_inbox'
+                      AND column_name='raw_body'
+                    """));
+            connection.rollback();
+            assertEquals("23514", assertThrows(SQLException.class, () -> sql.execute("""
+                    UPDATE provider_webhook_inbox SET currency=NULL WHERE provider_event_id='event_new'
+                    """)).getSQLState());
+            connection.rollback();
+        }
+    }
+
+    private static void applyWebhookInboxUpgrade(Statement sql, List<String> migrations)
+            throws Exception {
+        for (String migration : migrations.subList(1, migrations.size())) {
+            for (String command : SqlScripts.split(resource(migration))) {
+                sql.execute(command);
+            }
+        }
+    }
+
+    private static Object storeVerifiedWebhook(DataSource dataSource, String tenant) throws Exception {
+        String ingress = "com.elmpay.webhook.ingress.";
+        var context = Class.forName(ingress + "WebhookIngressService$Context");
+        var event = Class.forName(ingress + "WebhookIngressService$VerifiedEvent");
+        var inbox = Class.forName(ingress + "DataSourceWebhookInbox");
+        Instant received = Instant.parse("2026-01-01T00:00:00Z");
+        var scope = context.getConstructor(String.class, String.class, String.class, String.class,
+                Instant.class).newInstance(tenant, "project_one", "stripe", "merchant_one", received);
+        var verified = event.getConstructor(String.class, String.class, String.class, String.class,
+                Instant.class, String.class, Long.class, String.class, String.class, byte[].class)
+                .newInstance("event_new", "payment.succeeded", "payment_one", "order_one", received,
+                        "key_one", 9_007_199_254_740_993L, "USD", "provider-webhook-effect.v1",
+                        "{}".getBytes(StandardCharsets.UTF_8));
+        try {
+            return inbox.getMethod("store", context, event, String.class)
+                    .invoke(inbox.getConstructor(DataSource.class).newInstance(dataSource),
+                            scope, verified, "b".repeat(64));
+        } catch (InvocationTargetException failure) {
+            throw (Exception) failure.getCause();
+        }
+    }
+
     @Test
     void usageWatermarkMigrationPreservesLegacyAndRejectsHalfNullOrMutableSeals() throws Exception {
         String url = LoopbackPostgresTestCluster.jdbcUrl();
@@ -286,6 +413,8 @@ final class DatabaseMigratorTest {
                 "db/migration/V037__provider_webhook_inbox.sql",
                 "db/migration/V037_1__provider_webhook_processing.sql",
                 "db/migration/V037_2__provider_webhook_processor_runtime.sql",
+                "db/migration/V037_3__provider_webhook_raw_body_retirement.sql",
+                "db/migration/V037_4__provider_webhook_canonical_amount.sql",
                 "db/migration/V038__business_webhook_delivery.sql",
                 "db/migration/V039__payment_timeline_read_model.sql",
                 "db/migration/V054__apple_pay_lifecycle.sql",
