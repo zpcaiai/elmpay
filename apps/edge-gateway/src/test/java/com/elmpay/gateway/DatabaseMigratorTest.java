@@ -134,9 +134,29 @@ final class DatabaseMigratorTest {
         assertEquals("caller-setting", scalar(sql, "SELECT current_setting('app.webhook_endpoint_lookup_digest')"));
         assertEquals("42501", assertThrows(SQLException.class,
                 () -> sql.executeQuery("SELECT * FROM public.webhook_ingress_endpoint")).getSQLState());
+        PaymentAdminCommandSchemaVerifier.requireWebhookEndpointLookupScope(target);
         sql.execute("RESET ROLE");
         sql.execute("SET ROLE " + owner);
         assertEquals(resolver, scalar(sql, "SELECT version FROM public.elmpay_schema_history WHERE version='" + resolver + "'"));
+        target.setAutoCommit(false);
+        try {
+            var originalScope = target.setSavepoint();
+            sql.execute("ALTER FUNCTION public.elmpay_resolve_webhook_ingress_endpoint(text) SET row_security=off");
+            assertThrows(IllegalStateException.class,
+                    () -> PaymentAdminCommandSchemaVerifier.requireWebhookEndpointLookupScope(target));
+            target.rollback(originalScope);
+            sql.execute("DROP POLICY webhook_ingress_endpoint_token_lookup ON public.webhook_ingress_endpoint");
+            assertThrows(IllegalStateException.class,
+                    () -> PaymentAdminCommandSchemaVerifier.requireWebhookEndpointLookupScope(target));
+            sql.execute("""
+                    CREATE POLICY webhook_ingress_endpoint_token_lookup ON public.webhook_ingress_endpoint
+                    FOR SELECT TO CURRENT_USER USING (true)
+                    """);
+            assertThrows(IllegalStateException.class,
+                    () -> PaymentAdminCommandSchemaVerifier.requireWebhookEndpointLookupScope(target));
+        } finally {
+            target.rollback();
+        }
     }
 
     @Test

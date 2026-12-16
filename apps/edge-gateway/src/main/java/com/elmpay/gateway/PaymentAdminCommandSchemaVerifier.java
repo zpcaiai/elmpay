@@ -295,6 +295,7 @@ final class PaymentAdminCommandSchemaVerifier {
 
     private static void requireExactSecurityDefinerCapability(Connection connection)
             throws SQLException {
+        requireWebhookEndpointLookupScope(connection);
         try (PreparedStatement statement = connection.prepareStatement("""
                 SELECT count(*) = 9
                        AND bool_and(p.oid = ANY (ARRAY[
@@ -311,10 +312,7 @@ final class PaymentAdminCommandSchemaVerifier {
                        AND bool_and(owner.rolname = 'elmpay_migrator')
                        AND bool_and(COALESCE(p.proconfig, ARRAY[]::text[])
                          @> ARRAY['search_path=pg_catalog, public'])
-                       AND bool_and((p.proname = 'elmpay_resolve_webhook_ingress_endpoint'
-                           AND COALESCE(p.proconfig, ARRAY[]::text[]) @> ARRAY['row_security=off'])
-                         OR (p.proname <> 'elmpay_resolve_webhook_ingress_endpoint'
-                           AND COALESCE(p.proconfig, ARRAY[]::text[]) @> ARRAY['row_security=on']))
+                       AND bool_and(COALESCE(p.proconfig, ARRAY[]::text[]) @> ARRAY['row_security=on'])
                        AND bool_and(NOT EXISTS (
                          SELECT 1 FROM aclexplode(COALESCE(
                            p.proacl, acldefault('f', p.proowner))) acl
@@ -330,6 +328,29 @@ final class PaymentAdminCommandSchemaVerifier {
             if (!result.next() || !result.getBoolean(1)) {
                 throw new IllegalStateException(
                         "payment runtime SECURITY DEFINER capability boundary is invalid");
+            }
+        }
+    }
+
+    static void requireWebhookEndpointLookupScope(Connection connection) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("""
+                SELECT p.prosecdef AND p.proisstrict
+                   AND COALESCE(p.proconfig, ARRAY[]::text[])
+                       @> ARRAY['row_security=on', 'search_path=pg_catalog, public']
+                   AND endpoint.relowner = p.proowner
+                   AND endpoint.relrowsecurity AND endpoint.relforcerowsecurity
+                   AND policy.polcmd = 'r' AND policy.polpermissive
+                   AND policy.polroles = ARRAY[p.proowner]
+                   AND pg_get_expr(policy.polqual, policy.polrelid) =
+                       $policy$(((status)::text = 'ACTIVE'::text) AND ((token_digest)::text = current_setting('app.webhook_endpoint_lookup_digest'::text, true)))$policy$
+                  FROM pg_proc p
+                  JOIN pg_class endpoint ON endpoint.oid=to_regclass('public.webhook_ingress_endpoint')
+                  JOIN pg_policy policy ON policy.polrelid=endpoint.oid
+                   AND policy.polname='webhook_ingress_endpoint_token_lookup'
+                 WHERE p.oid=to_regprocedure('public.elmpay_resolve_webhook_ingress_endpoint(text)')
+                """); ResultSet result = statement.executeQuery()) {
+            if (!result.next() || !result.getBoolean(1)) {
+                throw new IllegalStateException("webhook endpoint lookup row security is invalid");
             }
         }
     }
