@@ -29,6 +29,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -44,7 +45,7 @@ import org.junit.jupiter.api.Test;
 
 /** Real PostgreSQL sealing and recovery; local signed result fixtures are not channel acceptance. */
 final class BillingUsagePostgresIT {
-    private static final Instant START = Instant.now().minus(Duration.ofDays(3));
+    private static final Instant START = Instant.now().truncatedTo(ChronoUnit.MICROS).minus(Duration.ofDays(3));
     private static final Instant END = START.plusSeconds(60);
     private static final String SUFFIX = UUID.randomUUID().toString().replace("-","");
     private static final String SCHEMA = "p1_usage_" + SUFFIX;
