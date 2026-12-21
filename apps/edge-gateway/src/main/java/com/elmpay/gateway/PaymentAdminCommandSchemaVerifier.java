@@ -13,7 +13,7 @@ import javax.sql.DataSource;
 /** Startup role/schema gate for the payment-owner refund command consumer. */
 final class PaymentAdminCommandSchemaVerifier {
     private static final Set<String> TABLE_PRIVILEGES = Set.of("SELECT", "INSERT", "UPDATE",
-            "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN");
+            "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER");
     private static final Set<String> COLUMN_PRIVILEGES = Set.of("SELECT", "INSERT", "UPDATE",
             "REFERENCES");
     private static final Map<String, Set<String>> EXPECTED = Map.ofEntries(
@@ -80,6 +80,7 @@ final class PaymentAdminCommandSchemaVerifier {
             connection.setReadOnly(true);
             connection.setAutoCommit(false);
             setSafeSearchPath(connection);
+            boolean supportsMaintain = connection.getMetaData().getDatabaseMajorVersion() >= 17;
             requireLeastPrivilegeSession(connection);
             for (String table : EXPECTED.keySet()) {
                 requireRealUnownedTable(connection, table);
@@ -88,11 +89,11 @@ final class PaymentAdminCommandSchemaVerifier {
                 requireForcedRls(connection, table);
             }
             for (Map.Entry<String, Set<String>> table : EXPECTED.entrySet()) {
-                requireExactPrivileges(connection, table.getKey(), table.getValue());
+                requireExactPrivileges(connection, table.getKey(), table.getValue(), supportsMaintain);
             }
             requireExactSequencePrivileges(connection, "outbox_event_sequence_no_seq",
                     Set.of("USAGE"));
-            requireNoUnexpectedRelationSurface(connection);
+            requireNoUnexpectedRelationSurface(connection, supportsMaintain);
             requireNoUnexpectedSequenceSurface(connection);
             requireNoWritableView(connection);
             requireExactSecurityDefinerCapability(connection);
@@ -179,7 +180,7 @@ final class PaymentAdminCommandSchemaVerifier {
     }
 
     private static void requireExactPrivileges(Connection connection, String table,
-            Set<String> expected) throws SQLException {
+            Set<String> expected, boolean supportsMaintain) throws SQLException {
         String qualified = "public." + table;
         for (String privilege : TABLE_PRIVILEGES) {
             boolean actual = tablePrivilege(connection, qualified, privilege);
@@ -192,6 +193,10 @@ final class PaymentAdminCommandSchemaVerifier {
                 throw new IllegalStateException(
                         "payment admin column privilege bypass is forbidden");
             }
+        }
+        // PostgreSQL 17 introduced MAINTAIN. No gateway table requires it.
+        if (supportsMaintain && tablePrivilege(connection, qualified, "MAINTAIN")) {
+            throw new IllegalStateException("payment admin table privilege boundary is invalid");
         }
         try (PreparedStatement statement = connection.prepareStatement("""
                 SELECT NOT EXISTS (
@@ -356,7 +361,7 @@ final class PaymentAdminCommandSchemaVerifier {
         }
     }
 
-    private static void requireNoUnexpectedRelationSurface(Connection connection)
+    private static void requireNoUnexpectedRelationSurface(Connection connection, boolean supportsMaintain)
             throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement("""
                 SELECT n.nspname, c.relname
@@ -374,13 +379,15 @@ final class PaymentAdminCommandSchemaVerifier {
                      OR has_table_privilege(current_user, c.oid, 'TRUNCATE')
                      OR has_table_privilege(current_user, c.oid, 'REFERENCES')
                      OR has_table_privilege(current_user, c.oid, 'TRIGGER')
-                     OR has_table_privilege(current_user, c.oid, 'MAINTAIN')
+                     OR CASE WHEN ? THEN has_table_privilege(current_user, c.oid, 'MAINTAIN')
+                             ELSE false END
                      OR has_any_column_privilege(current_user, c.oid, 'SELECT')
                      OR has_any_column_privilege(current_user, c.oid, 'INSERT')
                      OR has_any_column_privilege(current_user, c.oid, 'UPDATE')
                      OR has_any_column_privilege(current_user, c.oid, 'REFERENCES'))
                 ORDER BY n.nspname, c.relname
                 """)) {
+            statement.setBoolean(1, supportsMaintain);
             try (ResultSet result = statement.executeQuery()) {
                 Set<String> allowed = EXPECTED.keySet();
                 while (result.next()) {

@@ -743,6 +743,23 @@ final class DatabaseMigratorTest {
             } finally {
                 ddl.execute("REVOKE UPDATE ON public.elmpay_schema_history FROM elmpay_edge_gateway");
             }
+            if (connection.getMetaData().getDatabaseMajorVersion() >= 17) {
+                ddl.execute("GRANT MAINTAIN ON public.elmpay_schema_history TO elmpay_edge_gateway");
+                try {
+                    assertEquals("payment admin table privilege boundary is invalid",
+                            assertThrows(IllegalStateException.class, startup::verify).getMessage());
+                } finally {
+                    ddl.execute("REVOKE MAINTAIN ON public.elmpay_schema_history FROM elmpay_edge_gateway");
+                }
+                ddl.execute("CREATE TABLE public.unexpected_maintenance_target (id integer)");
+                try {
+                    ddl.execute("GRANT MAINTAIN ON public.unexpected_maintenance_target TO elmpay_edge_gateway");
+                    assertEquals("payment runtime has an unexpected relation or ownership surface",
+                            assertThrows(IllegalStateException.class, startup::verify).getMessage());
+                } finally {
+                    ddl.execute("DROP TABLE public.unexpected_maintenance_target");
+                }
+            }
         }
         startup.verify();
     }
