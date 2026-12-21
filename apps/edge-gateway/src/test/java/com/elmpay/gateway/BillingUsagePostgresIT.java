@@ -306,9 +306,20 @@ final class BillingUsagePostgresIT {
         long version = service(END).getSubscription(value.context(),value.id()).version();
         String constraint = "usage_outbox_failure_" + UUID.randomUUID().toString().replace("-","");
         try (Connection connection = DriverManager.getConnection(url,"elmpay_p1_admin","");
+                PreparedStatement format = connection.prepareStatement("""
+                        SELECT format($ddl$
+                            ALTER TABLE %I.outbox_event ADD CONSTRAINT %I
+                            CHECK (tenant_id <> %L::uuid OR event_type <> 'billing.subscription.renewal_due.v1')
+                            $ddl$, ?::text, ?::text, ?::text)
+                        """);
                 Statement sql = connection.createStatement()) {
-            sql.execute("ALTER TABLE " + SCHEMA + ".outbox_event ADD CONSTRAINT " + constraint
-                    + " CHECK(tenant_id<>'" + value.context().tenantId() + "' OR event_type<>'billing.subscription.renewal_due.v1')");
+            format.setString(1, SCHEMA);
+            format.setString(2, constraint);
+            format.setString(3, value.context().tenantId().toString());
+            try (ResultSet formatted = format.executeQuery()) {
+                assertTrue(formatted.next());
+                sql.execute(formatted.getString(1));
+            }
         }
         CommerceRuntimeException failure = assertThrows(CommerceRuntimeException.class, () -> enqueue(value));
         assertTrue(failure.getCause().getMessage().contains(constraint));

@@ -1021,11 +1021,16 @@ final class WebhookRecoveryPostgresIT {
     private static Fixture fixture() throws Exception {
         String tenant = "tenant_" + UUID.randomUUID().toString().replace("-","");
         Object repository = repository(new RealDatabase(ADMIN));
-        try (Connection connection = new RealDatabase(ADMIN).getConnection(); Statement sql = connection.createStatement()) {
+        try (Connection connection = new RealDatabase(ADMIN).getConnection();
+                var insert = connection.prepareStatement("""
+                        INSERT INTO webhook_endpoint
+                        VALUES (?, 'project_one', 'endpoint_one',
+                                'https://example.com/hook', 'example.com', 'ACTIVE', 2, now(), now())
+                        """)) {
             connection.setAutoCommit(false);
-            sql.execute("SELECT set_config('app.tenant_id','" + tenant + "',true)");
-            sql.execute("INSERT INTO webhook_endpoint VALUES ('" + tenant + "','project_one','endpoint_one',"
-                    + "'https://example.com/hook','example.com','ACTIVE',2,now(),now())");
+            setTestTenant(connection, tenant);
+            insert.setString(1, tenant);
+            insert.executeUpdate();
             connection.commit();
         }
         assertEquals(true,call(repository,"enqueue",tenant,"project_one","endpoint_one","event_one", "payment.succeeded",
@@ -1074,10 +1079,15 @@ final class WebhookRecoveryPostgresIT {
     private static Connection tenant(Fixture value) throws SQLException {
         Connection connection = new RealDatabase(ADMIN).getConnection();
         connection.setAutoCommit(false);
-        try (Statement sql = connection.createStatement()) {
-            sql.execute("SELECT set_config('app.tenant_id','" + value.tenant() + "',true)");
-        }
+        setTestTenant(connection, value.tenant());
         return connection;
+    }
+
+    private static void setTestTenant(Connection connection, String tenant) throws SQLException {
+        try (var statement = connection.prepareStatement("SELECT set_config('app.tenant_id', ?, true)")) {
+            statement.setString(1, tenant);
+            statement.execute();
+        }
     }
 
     private static String query(Fixture value,String query) throws SQLException {

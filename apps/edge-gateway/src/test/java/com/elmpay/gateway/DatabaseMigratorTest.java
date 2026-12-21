@@ -132,14 +132,15 @@ final class DatabaseMigratorTest {
             applyMigration(owner, base);
             if (populated) {
                 for (String tenant : List.of(tenantA, tenantB)) {
-                    sql.execute("SET LOCAL app.tenant_id = '" + tenant + "'");
+                    setTestTenant(sql, tenant, true);
                     sql.execute("""
                             INSERT INTO public.outbox_event
                             (id, tenant_id, project_id, aggregate_type, aggregate_id, event_type,
                              event_version, payload, correlation_id, created_at)
-                            VALUES (gen_random_uuid(), '%s', gen_random_uuid(), 'payment', gen_random_uuid(),
+                            VALUES (gen_random_uuid(), current_setting('app.tenant_id')::uuid,
+                                    gen_random_uuid(), 'payment', gen_random_uuid(),
                                     'payment.created', 1, '{}'::jsonb, 'correlation', clock_timestamp())
-                            """.formatted(tenant));
+                            """);
                 }
             }
             owner.commit();
@@ -169,7 +170,7 @@ final class DatabaseMigratorTest {
                     SELECT count(*) FROM pg_policies WHERE schemaname='public' AND tablename='outbox_event'
                     """));
             for (String tenant : List.of(tenantA, tenantB)) {
-                sql.execute("SET LOCAL app.tenant_id = '" + tenant + "'");
+                setTestTenant(sql, tenant, true);
                 assertEquals(populated ? "1:1" : "0:0", scalar(sql, """
                         SELECT count(*) || ':' || count(*) FILTER (
                             WHERE next_attempt_at = created_at AND tenant_id = current_setting('app.tenant_id')::uuid)
@@ -243,7 +244,7 @@ final class DatabaseMigratorTest {
                         'public.event_aggregate_revision'::regclass)
                     """));
             for (String tenant : List.of(tenantA, tenantB)) {
-                sql.execute("SET LOCAL app.tenant_id = '" + tenant + "'");
+                setTestTenant(sql, tenant, true);
                 boolean firstTenant = tenant.equals(tenantA);
                 assertEquals(populated ? (firstTenant ? "1,2" : "1") : "empty", scalar(sql, """
                         SELECT coalesce(string_agg(aggregate_revision::text, ',' ORDER BY sequence_no), 'empty')
@@ -625,7 +626,7 @@ final class DatabaseMigratorTest {
                     SELECT count(*) FROM pg_policies WHERE schemaname='public' AND tablename='payment_attempt'
                     """));
             for (String tenant : List.of(tenantA, tenantB)) {
-                sql.execute("SET LOCAL app.tenant_id = '" + tenant + "'");
+                setTestTenant(sql, tenant, true);
                 assertEquals(populated ? "1:1" : "0:0", scalar(sql, """
                         SELECT count(*) || ':' || count(*) FILTER (
                             WHERE lease_owner = 'legacy:' || id::text AND fencing_token = 1
@@ -864,13 +865,19 @@ final class DatabaseMigratorTest {
         assertEquals(checksum, scalar(sql, "SELECT checksum FROM public.elmpay_schema_history WHERE version='" + original + "'"));
         for (String[] endpoint : List.of(new String[] {"tenant_a", "a", "ACTIVE"},
                 new String[] {"tenant_b", "b", "ACTIVE"}, new String[] {"tenant_c", "c", "REVOKED"})) {
-            sql.execute("SELECT set_config('app.tenant_id','" + endpoint[0] + "',false)");
-            sql.execute("""
+            setTestTenant(sql, endpoint[0], false);
+            try (var insert = target.prepareStatement("""
                     INSERT INTO public.webhook_ingress_endpoint
                         (endpoint_id, token_digest, tenant_id, project_id, provider,
                          merchant_account_id, status, created_at)
-                    VALUES ('%s',repeat('%s',64),'%s','project_one','stripe','merchant_one','%s', now())
-                    """.formatted(endpoint[0], endpoint[1], endpoint[0], endpoint[2]));
+                    VALUES (?, repeat(?, 64), ?, 'project_one', 'stripe', 'merchant_one', ?, now())
+                    """)) {
+                insert.setString(1, endpoint[0]);
+                insert.setString(2, endpoint[1]);
+                insert.setString(3, endpoint[0]);
+                insert.setString(4, endpoint[2]);
+                insert.executeUpdate();
+            }
         }
         assertEquals("true", scalar(sql, """
                 SELECT relforcerowsecurity::text FROM pg_class WHERE oid='public.webhook_ingress_endpoint'::regclass
@@ -965,7 +972,7 @@ final class DatabaseMigratorTest {
             sql.execute("ALTER TABLE webhook_ingress_endpoint OWNER TO " + owner);
             sql.execute("ALTER FUNCTION elmpay_resolve_webhook_ingress_endpoint(text) OWNER TO " + owner);
             sql.execute("SET ROLE " + owner);
-            sql.execute("SELECT set_config('app.tenant_id','" + tenant + "',false)");
+            setTestTenant(sql, tenant, false);
             sql.execute("""
                     INSERT INTO provider_webhook_inbox
                         (tenant_id, project_id, provider, merchant_account_id, provider_event_id,
@@ -1072,7 +1079,7 @@ final class DatabaseMigratorTest {
             sql.execute("CREATE SCHEMA " + schema + " AUTHORIZATION " + owner);
             sql.execute("SET ROLE " + owner);
             sql.execute("SET search_path TO " + schema + ",public");
-            sql.execute("SELECT set_config('app.tenant_id','" + tenant + "',false)");
+            setTestTenant(sql, tenant, false);
             for (String name : new String[] {"V032__payment_runtime.sql","V034__durable_refund_runtime.sql",
                     "V012__event_delivery_runtime.sql","V012_1__event_envelope_revision.sql",
                     "V066__durable_commerce_runtime.sql"}) {
@@ -1125,25 +1132,40 @@ final class DatabaseMigratorTest {
             sql.execute("UPDATE subscription_billing_cycle SET state='succeeded',provider_result_digest=repeat('a',64)");
             assertEquals("5:1:false:succeeded",scalar(sql,"SELECT captured_usage_quantity||':'||usage_watermark_version||':'||"
                     + "usage_reconciliation_required||':'||state FROM subscription_billing_cycle"));
-            sql.execute("INSERT INTO subscription_usage_inbox "
-                    + "(tenant_id,project_id,subscription_id,idempotency_key,request_digest,quantity,received_at) "
-                    + "VALUES ('" + tenant + "','" + project + "','" + subscription + "','legacy_usage',repeat('d',64),7,now())");
+            try (var insert = connection.prepareStatement("""
+                    INSERT INTO subscription_usage_inbox
+                        (tenant_id, project_id, subscription_id, idempotency_key, request_digest, quantity, received_at)
+                    VALUES (?, ?, ?, 'legacy_usage', repeat('d', 64), 7, now())
+                    """)) {
+                insert.setObject(1, UUID.fromString(tenant));
+                insert.setObject(2, UUID.fromString(project));
+                insert.setObject(3, UUID.fromString(subscription));
+                insert.executeUpdate();
+            }
             for (String command : SqlScripts.split(resource("db/migration/V109_1__usage_acceptance_order.sql"))) {
                 sql.execute(command);
             }
             assertEquals("true",scalar(sql,"SELECT usage_traceability_requires_reconciliation::text FROM billing_subscription"));
             assertEquals("1",scalar(sql,"SELECT count(*) FROM subscription_usage_inbox WHERE accepted_subscription_version IS NULL"));
             assertThrows(SQLException.class, () -> sql.execute("UPDATE subscription_usage_inbox SET accepted_subscription_version=1"));
-            String acceptance = "INSERT INTO subscription_usage_inbox "
-                    + "(tenant_id,project_id,subscription_id,idempotency_key,request_digest,quantity,received_at,accepted_subscription_version) "
-                    + "VALUES ('" + tenant + "','" + project + "','" + subscription + "',?,repeat('a',64),2,now(),?)";
-            try (var insert = connection.prepareStatement(acceptance)) {
-                insert.setString(1,"invalid_version");insert.setLong(2,0);
+            try (var insert = connection.prepareStatement("""
+                    INSERT INTO subscription_usage_inbox
+                        (tenant_id, project_id, subscription_id, idempotency_key,
+                         request_digest, quantity, received_at, accepted_subscription_version)
+                    VALUES (?, ?, ?, ?, repeat('a', 64), 2, now(), ?)
+                    """)) {
+                insert.setObject(1, UUID.fromString(tenant));
+                insert.setObject(2, UUID.fromString(project));
+                insert.setObject(3, UUID.fromString(subscription));
+                insert.setString(4, "invalid_version");
+                insert.setLong(5, 0);
                 SQLException invalid = assertThrows(SQLException.class,insert::executeUpdate);
                 assertEquals("23514",invalid.getSQLState());
                 assertTrue(invalid.getMessage().contains("subscription_usage_acceptance_positive"));
-                insert.setString(1,"ordered_usage");insert.setLong(2,2);assertEquals(1,insert.executeUpdate());
-                insert.setString(1,"duplicate_version");
+                insert.setString(4, "ordered_usage");
+                insert.setLong(5, 2);
+                assertEquals(1, insert.executeUpdate());
+                insert.setString(4, "duplicate_version");
                 SQLException duplicate = assertThrows(SQLException.class,insert::executeUpdate);
                 assertEquals("23505",duplicate.getSQLState());
                 assertTrue(duplicate.getMessage().contains("subscription_usage_accepted_version_once"));
@@ -1157,7 +1179,7 @@ final class DatabaseMigratorTest {
                     + "|" + scalar(sql,"SELECT string_agg(row_to_json(u)::text,',' ORDER BY idempotency_key) FROM subscription_usage_inbox u");
             String digest = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
                     .digest(postImage.getBytes(StandardCharsets.UTF_8)));
-            sql.execute("SELECT set_config('app.tenant_id','" + UUID.randomUUID() + "',false)");
+            setTestTenant(sql, UUID.randomUUID().toString(), false);
             assertEquals("0",scalar(sql,"SELECT count(*) FROM subscription_billing_cycle"));
             assertEquals("false",scalar(sql,"SELECT (rolsuper OR rolbypassrls)::text FROM pg_roles WHERE rolname=current_user"));
             System.out.println("usage_schema_jvm_pid=" + ProcessHandle.current().pid()
@@ -1285,6 +1307,14 @@ final class DatabaseMigratorTest {
             System.out.println("webhook_schema_jvm_pid=" + ProcessHandle.current().pid()
                     + " pg_backend_pid=" + backendPid + " schema=" + schema
                     + " history_rows=4 postimage_sha256=" + digest);
+        }
+    }
+
+    private static void setTestTenant(Statement sql, String tenant, boolean local) throws SQLException {
+        try (var statement = sql.getConnection().prepareStatement("SELECT set_config('app.tenant_id', ?, ?)")) {
+            statement.setString(1, tenant);
+            statement.setBoolean(2, local);
+            statement.execute();
         }
     }
 
