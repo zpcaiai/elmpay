@@ -15,6 +15,9 @@ import java.security.GeneralSecurityException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -24,6 +27,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import javax.net.ssl.SNIHostName;
@@ -72,8 +76,17 @@ public final class WebhookDeliveryService {
 
     public record Delivery(long deliveryId, String tenantId, String projectId, String endpointId,
             URI endpoint, String eventId, String eventType, byte[] payload,
-            int attemptCount, int maxAttempts, String leaseOwner, long fencingToken)
+            int attemptCount, int maxAttempts, String leaseOwner, long fencingToken,
+            String approvedHost)
             implements AutoCloseable {
+        public Delivery(long deliveryId, String tenantId, String projectId, String endpointId,
+                URI endpoint, String eventId, String eventType, byte[] payload,
+                int attemptCount, int maxAttempts, String leaseOwner, long fencingToken) {
+            this(deliveryId, tenantId, projectId, endpointId, endpoint, eventId, eventType, payload,
+                    attemptCount, maxAttempts, leaseOwner, fencingToken,
+                    Objects.requireNonNull(endpoint, "endpoint").getHost());
+        }
+
         public Delivery {
             if (deliveryId <= 0) {
                 throw new IllegalArgumentException("deliveryId must be positive");
@@ -164,11 +177,18 @@ public final class WebhookDeliveryService {
         private static final int MAX_RESPONSE_HEADER_BYTES = 65_536;
         private final Duration connectTimeout;
         private final SSLSocketFactory socketFactory;
+        private final Supplier<Socket> connections;
 
         public JdkTransport(Duration connectTimeout) {
+            this(connectTimeout, Socket::new, (SSLSocketFactory) SSLSocketFactory.getDefault());
+        }
+
+        JdkTransport(Duration connectTimeout, Supplier<Socket> connections,
+                SSLSocketFactory socketFactory) {
             positive(connectTimeout, "connectTimeout");
             this.connectTimeout = connectTimeout;
-            this.socketFactory = (SSLSocketFactory) SSLSocketFactory.getDefault();
+            this.connections = Objects.requireNonNull(connections, "connections");
+            this.socketFactory = Objects.requireNonNull(socketFactory, "socketFactory");
         }
 
         @Override
@@ -180,42 +200,57 @@ public final class WebhookDeliveryService {
                     throw new SecurityException(
                             "validated webhook address became non-public before connect");
                 }
+                SSLSocket tls;
                 try {
-                    return sendPinned(request, address);
+                    tls = connectPinned(request, address);
                 } catch (IOException exception) {
                     if (failure == null) {
                         failure = exception;
                     } else {
                         failure.addSuppressed(exception);
                     }
+                    continue;
+                }
+                // After writing starts, an I/O error can follow a completed POST.
+                // Let the durable retry policy handle that uncertain result.
+                try (tls) {
+                    writeRequest(tls.getOutputStream(), request);
+                    return readResponse(tls.getInputStream());
                 }
             }
             throw failure == null ? new IOException("webhook endpoint has no pinned addresses")
                     : failure;
         }
 
-        private HttpResult sendPinned(OutboundRequest request, InetAddress address)
+        private SSLSocket connectPinned(OutboundRequest request, InetAddress address)
                 throws IOException {
             EndpointPolicy.ValidatedEndpoint target = request.target();
             int connectMilliseconds = timeoutMilliseconds(connectTimeout);
             int requestMilliseconds = timeoutMilliseconds(request.timeout());
-            try (Socket connection = new Socket()) {
+            Socket connection = connections.get();
+            SSLSocket tls = null;
+            try {
                 connection.connect(new InetSocketAddress(address, target.port()),
                         connectMilliseconds);
                 connection.setSoTimeout(requestMilliseconds);
-                try (SSLSocket tls = (SSLSocket) socketFactory.createSocket(connection,
-                        target.host(), target.port(), true)) {
-                    tls.setEnabledProtocols(new String[] {"TLSv1.3"});
-                    SSLParameters parameters = tls.getSSLParameters();
-                    parameters.setEndpointIdentificationAlgorithm("HTTPS");
-                    parameters.setServerNames(List.of(new SNIHostName(target.host())));
-                    parameters.setApplicationProtocols(new String[] {"http/1.1"});
-                    tls.setSSLParameters(parameters);
-                    tls.setUseClientMode(true);
-                    tls.startHandshake();
-                    writeRequest(tls.getOutputStream(), request);
-                    return readResponse(tls.getInputStream());
+                tls = (SSLSocket) socketFactory.createSocket(connection,
+                        target.host(), target.port(), true);
+                tls.setEnabledProtocols(new String[] {"TLSv1.3"});
+                SSLParameters parameters = tls.getSSLParameters();
+                parameters.setEndpointIdentificationAlgorithm("HTTPS");
+                parameters.setServerNames(List.of(new SNIHostName(target.host())));
+                parameters.setApplicationProtocols(new String[] {"http/1.1"});
+                tls.setSSLParameters(parameters);
+                tls.setUseClientMode(true);
+                tls.startHandshake();
+                return tls;
+            } catch (IOException | RuntimeException failure) {
+                try {
+                    (tls == null ? connection : tls).close();
+                } catch (IOException closeFailure) {
+                    failure.addSuppressed(closeFailure);
                 }
+                throw failure;
             }
         }
 
@@ -241,11 +276,26 @@ public final class WebhookDeliveryService {
 
         private static HttpResult readResponse(InputStream input) throws IOException {
             int[] consumed = {0};
+            HttpResult response;
+            do {
+                response = readResponseHead(input, consumed);
+                if (response.statusCode() == 101) {
+                    throw new IOException("webhook HTTP protocol upgrades are not supported");
+                }
+            } while (response.statusCode() < 200);
+            return response;
+        }
+
+        private static HttpResult readResponseHead(InputStream input, int[] consumed)
+                throws IOException {
             String statusLine = readLine(input, consumed);
             if (!statusLine.matches("HTTP/1\\.[01] [0-9]{3}( .*)?")) {
                 throw new IOException("invalid webhook HTTP response status line");
             }
             int statusCode = Integer.parseInt(statusLine.substring(9, 12));
+            if (statusCode < 100 || statusCode > 599) {
+                throw new IOException("invalid webhook HTTP status code");
+            }
             Map<String, List<String>> headers = new LinkedHashMap<>();
             while (true) {
                 String line = readLine(input, consumed);
@@ -318,6 +368,15 @@ public final class WebhookDeliveryService {
         InetAddress[] resolve(String host) throws UnknownHostException;
     }
 
+    private static final class EndpointDnsLookupException extends SecurityException {
+        @java.io.Serial
+        private static final long serialVersionUID = 1L;
+
+        private EndpointDnsLookupException(UnknownHostException cause) {
+            super("webhook endpoint DNS resolution failed", cause);
+        }
+    }
+
     public interface Outbox {
         Optional<Delivery> claim(String tenantId, Instant now, Instant leaseUntil);
 
@@ -325,6 +384,12 @@ public final class WebhookDeliveryService {
 
         void reschedule(Delivery delivery, int statusCode, String errorCode,
                 Instant nextAttemptAt);
+
+        /** Passes the observed completion time to stores that record attempt timestamps. */
+        default void reschedule(Delivery delivery, int statusCode, String errorCode,
+                Instant completedAt, Instant nextAttemptAt) {
+            reschedule(delivery, statusCode, errorCode, nextAttemptAt);
+        }
 
         void deadLetter(Delivery delivery, int statusCode, String errorCode, Instant failedAt);
     }
@@ -410,6 +475,10 @@ public final class WebhookDeliveryService {
         }
 
         public ValidatedEndpoint validate(URI endpoint) {
+            return validate(endpoint, Objects.requireNonNull(endpoint, "endpoint").getHost());
+        }
+
+        private ValidatedEndpoint validate(URI endpoint, String approvedHost) {
             Objects.requireNonNull(endpoint, "endpoint");
             if (endpoint.isOpaque() || !endpoint.isAbsolute()
                     || !"https".equalsIgnoreCase(endpoint.getScheme()) || endpoint.getHost() == null
@@ -418,10 +487,12 @@ public final class WebhookDeliveryService {
                 throw new SecurityException("webhook endpoint must be an absolute HTTPS URI on port 443");
             }
             String host;
+            String boundHost;
             try {
                 host = normalizeHost(endpoint.getHost(), "endpoint host");
+                boundHost = normalizeHost(approvedHost, "approved host");
             } catch (IllegalArgumentException exception) {
-                throw new SecurityException("webhook endpoint host is not canonical", exception);
+                throw new SecurityException("webhook endpoint or approved host is not canonical", exception);
             }
             String authority = endpoint.getRawAuthority();
             if (authority == null || authority.contains("%") || authority.contains("\\")
@@ -432,11 +503,14 @@ public final class WebhookDeliveryService {
             if (!approvedHosts.contains(host)) {
                 throw new SecurityException("webhook endpoint host is not allowlisted");
             }
+            if (!host.equals(boundHost)) {
+                throw new SecurityException("webhook endpoint host does not match its approval");
+            }
             InetAddress[] addresses;
             try {
                 addresses = resolver.resolve(host);
             } catch (UnknownHostException exception) {
-                throw new SecurityException("webhook endpoint DNS resolution failed", exception);
+                throw new EndpointDnsLookupException(exception);
             }
             if (addresses == null || addresses.length == 0) {
                 throw new SecurityException("webhook endpoint resolved to no addresses");
@@ -530,8 +604,8 @@ public final class WebhookDeliveryService {
     }
 
     public Outcome deliverNext() {
-        Instant now = Instant.now(clock);
-        Optional<Delivery> claimed = outbox.claim(tenantId, now, now.plus(leaseDuration));
+        Instant startedAt = clock.instant();
+        Optional<Delivery> claimed = outbox.claim(tenantId, startedAt, startedAt.plus(leaseDuration));
         if (claimed.isEmpty()) {
             return Outcome.IDLE;
         }
@@ -541,17 +615,18 @@ public final class WebhookDeliveryService {
             throw new SecurityException("outbox returned a cross-tenant delivery");
         }
         try {
-            EndpointPolicy.ValidatedEndpoint endpoint = endpointPolicy.validate(delivery.endpoint());
-            SigningKey key = keyRing.current(delivery.projectId(), now);
-            String timestamp = Long.toString(now.getEpochSecond());
+            EndpointPolicy.ValidatedEndpoint endpoint = endpointPolicy.validate(
+                    delivery.endpoint(), delivery.approvedHost());
+            Instant signingAt = clock.instant();
+            SigningKey key = keyRing.current(delivery.projectId(), signingAt);
+            long timestamp = signingAt.getEpochSecond();
             byte[] payload = delivery.payload();
             HttpResult response;
             try {
                 byte[] signingSecret = key.secret();
                 String signatureHeader;
                 try {
-                    signatureHeader = signingHeader(now.getEpochSecond(), signingSecret,
-                            payload);
+                    signatureHeader = signingHeader(timestamp, signingSecret, payload);
                 } finally {
                     java.util.Arrays.fill(signingSecret, (byte) 0);
                 }
@@ -560,7 +635,7 @@ public final class WebhookDeliveryService {
                 headers.put("User-Agent", "elmpay-webhook-delivery/1");
                 headers.put("X-Elmpay-Event-Id", delivery.eventId());
                 headers.put("X-Elmpay-Event-Type", delivery.eventType());
-                headers.put("X-Elmpay-Timestamp", timestamp);
+                headers.put("X-Elmpay-Timestamp", Long.toString(timestamp));
                 headers.put("X-Elmpay-Key-Id", key.keyId());
                 headers.put("X-Elmpay-Signature", signatureHeader);
                 try (OutboundRequest request = new OutboundRequest(endpoint, headers, payload,
@@ -570,36 +645,69 @@ public final class WebhookDeliveryService {
             } finally {
                 java.util.Arrays.fill(payload, (byte) 0);
             }
+            Instant completedAt = clock.instant();
             if (response.statusCode() >= 200 && response.statusCode() < 300) {
-                outbox.markDelivered(delivery, response.statusCode(), now);
+                outbox.markDelivered(delivery, response.statusCode(), completedAt);
                 return Outcome.DELIVERED;
             }
             if (response.statusCode() >= 300 && response.statusCode() < 400) {
-                outbox.deadLetter(delivery, response.statusCode(), "HTTP_REDIRECT_FORBIDDEN", now);
+                outbox.deadLetter(delivery, response.statusCode(), "HTTP_REDIRECT_FORBIDDEN", completedAt);
                 return Outcome.DEAD_LETTERED;
             }
             if (!retryable(response.statusCode())) {
-                outbox.deadLetter(delivery, response.statusCode(), "HTTP_TERMINAL", now);
+                outbox.deadLetter(delivery, response.statusCode(), "HTTP_TERMINAL", completedAt);
                 return Outcome.DEAD_LETTERED;
             }
-            return retryOrDeadLetter(delivery, response.statusCode(), "HTTP_RETRYABLE", now);
+            return retryOrDeadLetter(delivery, response.statusCode(), "HTTP_RETRYABLE", completedAt,
+                    retryAfter(response, completedAt));
+        } catch (EndpointDnsLookupException exception) {
+            return retryOrDeadLetter(delivery, 0, "DNS_RESOLUTION_FAILED", clock.instant(), Duration.ZERO);
         } catch (SecurityException exception) {
-            outbox.deadLetter(delivery, 0, "SECURITY_POLICY", now);
+            outbox.deadLetter(delivery, 0, "SECURITY_POLICY", clock.instant());
             return Outcome.DEAD_LETTERED;
         } catch (IOException exception) {
-            return retryOrDeadLetter(delivery, 0, "TRANSPORT_IO", now);
+            return retryOrDeadLetter(delivery, 0, "TRANSPORT_IO", clock.instant(), Duration.ZERO);
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
-            return retryOrDeadLetter(delivery, 0, "TRANSPORT_INTERRUPTED", now);
+            return retryOrDeadLetter(delivery, 0, "TRANSPORT_INTERRUPTED", clock.instant(), Duration.ZERO);
         } finally {
             delivery.close();
         }
     }
 
-    private Outcome retryOrDeadLetter(Delivery delivery, int statusCode, String errorCode, Instant now) {
+    private Duration retryAfter(HttpResult response, Instant completedAt) {
+        if (response.statusCode() != 429 && response.statusCode() != 503) {
+            return Duration.ZERO;
+        }
+        List<String> values = response.headers().entrySet().stream()
+                .filter(header -> header.getKey().equalsIgnoreCase("Retry-After"))
+                .flatMap(header -> header.getValue().stream())
+                .limit(2)
+                .toList();
+        if (values.size() != 1 || values.getFirst() == null) {
+            return Duration.ZERO;
+        }
+        String value = values.getFirst().strip();
+        if (value.matches("[0-9]+")) {
+            try {
+                return Duration.ofSeconds(Long.parseLong(value));
+            } catch (NumberFormatException exception) {
+                return maximumBackoff;
+            }
+        }
+        try {
+            Instant retryAt = ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant();
+            return Duration.between(completedAt, retryAt);
+        } catch (DateTimeParseException exception) {
+            return Duration.ZERO;
+        }
+    }
+
+    private Outcome retryOrDeadLetter(Delivery delivery, int statusCode, String errorCode,
+            Instant completedAt, Duration requestedDelay) {
         int attempted = delivery.attemptCount() + 1;
         if (attempted >= delivery.maxAttempts()) {
-            outbox.deadLetter(delivery, statusCode, errorCode, now);
+            outbox.deadLetter(delivery, statusCode, errorCode, completedAt);
             return Outcome.DEAD_LETTERED;
         }
         long multiplier = 1L << Math.min(delivery.attemptCount(), 20);
@@ -609,10 +717,13 @@ public final class WebhookDeliveryService {
         } catch (ArithmeticException exception) {
             delay = maximumBackoff;
         }
+        if (requestedDelay.compareTo(delay) > 0) {
+            delay = requestedDelay;
+        }
         if (delay.compareTo(maximumBackoff) > 0) {
             delay = maximumBackoff;
         }
-        outbox.reschedule(delivery, statusCode, errorCode, now.plus(delay));
+        outbox.reschedule(delivery, statusCode, errorCode, completedAt, completedAt.plus(delay));
         return Outcome.RETRY_SCHEDULED;
     }
 

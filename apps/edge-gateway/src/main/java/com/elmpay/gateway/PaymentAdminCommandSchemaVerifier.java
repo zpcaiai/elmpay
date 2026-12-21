@@ -13,10 +13,11 @@ import javax.sql.DataSource;
 /** Startup role/schema gate for the payment-owner refund command consumer. */
 final class PaymentAdminCommandSchemaVerifier {
     private static final Set<String> TABLE_PRIVILEGES = Set.of("SELECT", "INSERT", "UPDATE",
-            "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN");
+            "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER");
     private static final Set<String> COLUMN_PRIVILEGES = Set.of("SELECT", "INSERT", "UPDATE",
             "REFERENCES");
     private static final Map<String, Set<String>> EXPECTED = Map.ofEntries(
+            Map.entry("elmpay_schema_history", Set.of("SELECT")),
             Map.entry("admin_domain_command", Set.of()),
             Map.entry("admin_domain_command_signal", Set.of()),
             Map.entry("admin_action_effect_receipt", Set.of()),
@@ -64,7 +65,7 @@ final class PaymentAdminCommandSchemaVerifier {
             Map.entry("risk_runtime_list_entry", Set.of()),
             Map.entry("risk_runtime_case_resolution", Set.of()));
     private static final List<String> FORCE_RLS = EXPECTED.keySet().stream()
-            .filter(table -> !Set.of("rollout_execution", "admin_rollout_stage_approval",
+            .filter(table -> !Set.of("elmpay_schema_history", "rollout_execution", "admin_rollout_stage_approval",
                     "risk_runtime_operation_request", "risk_runtime_list_entry",
                     "risk_runtime_case_resolution").contains(table))
             .toList();
@@ -79,6 +80,7 @@ final class PaymentAdminCommandSchemaVerifier {
             connection.setReadOnly(true);
             connection.setAutoCommit(false);
             setSafeSearchPath(connection);
+            boolean supportsMaintain = connection.getMetaData().getDatabaseMajorVersion() >= 17;
             requireLeastPrivilegeSession(connection);
             for (String table : EXPECTED.keySet()) {
                 requireRealUnownedTable(connection, table);
@@ -87,11 +89,11 @@ final class PaymentAdminCommandSchemaVerifier {
                 requireForcedRls(connection, table);
             }
             for (Map.Entry<String, Set<String>> table : EXPECTED.entrySet()) {
-                requireExactPrivileges(connection, table.getKey(), table.getValue());
+                requireExactPrivileges(connection, table.getKey(), table.getValue(), supportsMaintain);
             }
             requireExactSequencePrivileges(connection, "outbox_event_sequence_no_seq",
                     Set.of("USAGE"));
-            requireNoUnexpectedRelationSurface(connection);
+            requireNoUnexpectedRelationSurface(connection, supportsMaintain);
             requireNoUnexpectedSequenceSurface(connection);
             requireNoWritableView(connection);
             requireExactSecurityDefinerCapability(connection);
@@ -178,7 +180,7 @@ final class PaymentAdminCommandSchemaVerifier {
     }
 
     private static void requireExactPrivileges(Connection connection, String table,
-            Set<String> expected) throws SQLException {
+            Set<String> expected, boolean supportsMaintain) throws SQLException {
         String qualified = "public." + table;
         for (String privilege : TABLE_PRIVILEGES) {
             boolean actual = tablePrivilege(connection, qualified, privilege);
@@ -191,6 +193,10 @@ final class PaymentAdminCommandSchemaVerifier {
                 throw new IllegalStateException(
                         "payment admin column privilege bypass is forbidden");
             }
+        }
+        // PostgreSQL 17 introduced MAINTAIN. No gateway table requires it.
+        if (supportsMaintain && tablePrivilege(connection, qualified, "MAINTAIN")) {
+            throw new IllegalStateException("payment admin table privilege boundary is invalid");
         }
         try (PreparedStatement statement = connection.prepareStatement("""
                 SELECT NOT EXISTS (
@@ -295,6 +301,7 @@ final class PaymentAdminCommandSchemaVerifier {
 
     private static void requireExactSecurityDefinerCapability(Connection connection)
             throws SQLException {
+        requireWebhookEndpointLookupScope(connection);
         try (PreparedStatement statement = connection.prepareStatement("""
                 SELECT count(*) = 9
                        AND bool_and(p.oid = ANY (ARRAY[
@@ -311,10 +318,7 @@ final class PaymentAdminCommandSchemaVerifier {
                        AND bool_and(owner.rolname = 'elmpay_migrator')
                        AND bool_and(COALESCE(p.proconfig, ARRAY[]::text[])
                          @> ARRAY['search_path=pg_catalog, public'])
-                       AND bool_and((p.proname = 'elmpay_resolve_webhook_ingress_endpoint'
-                           AND COALESCE(p.proconfig, ARRAY[]::text[]) @> ARRAY['row_security=off'])
-                         OR (p.proname <> 'elmpay_resolve_webhook_ingress_endpoint'
-                           AND COALESCE(p.proconfig, ARRAY[]::text[]) @> ARRAY['row_security=on']))
+                       AND bool_and(COALESCE(p.proconfig, ARRAY[]::text[]) @> ARRAY['row_security=on'])
                        AND bool_and(NOT EXISTS (
                          SELECT 1 FROM aclexplode(COALESCE(
                            p.proacl, acldefault('f', p.proowner))) acl
@@ -334,7 +338,30 @@ final class PaymentAdminCommandSchemaVerifier {
         }
     }
 
-    private static void requireNoUnexpectedRelationSurface(Connection connection)
+    static void requireWebhookEndpointLookupScope(Connection connection) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("""
+                SELECT p.prosecdef AND p.proisstrict
+                   AND COALESCE(p.proconfig, ARRAY[]::text[])
+                       @> ARRAY['row_security=on', 'search_path=pg_catalog, public']
+                   AND endpoint.relowner = p.proowner
+                   AND endpoint.relrowsecurity AND endpoint.relforcerowsecurity
+                   AND policy.polcmd = 'r' AND policy.polpermissive
+                   AND policy.polroles = ARRAY[p.proowner]
+                   AND pg_get_expr(policy.polqual, policy.polrelid) =
+                       $policy$(((status)::text = 'ACTIVE'::text) AND ((token_digest)::text = current_setting('app.webhook_endpoint_lookup_digest'::text, true)))$policy$
+                  FROM pg_proc p
+                  JOIN pg_class endpoint ON endpoint.oid=to_regclass('public.webhook_ingress_endpoint')
+                  JOIN pg_policy policy ON policy.polrelid=endpoint.oid
+                   AND policy.polname='webhook_ingress_endpoint_token_lookup'
+                 WHERE p.oid=to_regprocedure('public.elmpay_resolve_webhook_ingress_endpoint(text)')
+                """); ResultSet result = statement.executeQuery()) {
+            if (!result.next() || !result.getBoolean(1)) {
+                throw new IllegalStateException("webhook endpoint lookup row security is invalid");
+            }
+        }
+    }
+
+    private static void requireNoUnexpectedRelationSurface(Connection connection, boolean supportsMaintain)
             throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement("""
                 SELECT n.nspname, c.relname
@@ -352,13 +379,15 @@ final class PaymentAdminCommandSchemaVerifier {
                      OR has_table_privilege(current_user, c.oid, 'TRUNCATE')
                      OR has_table_privilege(current_user, c.oid, 'REFERENCES')
                      OR has_table_privilege(current_user, c.oid, 'TRIGGER')
-                     OR has_table_privilege(current_user, c.oid, 'MAINTAIN')
+                     OR CASE WHEN ? THEN has_table_privilege(current_user, c.oid, 'MAINTAIN')
+                             ELSE false END
                      OR has_any_column_privilege(current_user, c.oid, 'SELECT')
                      OR has_any_column_privilege(current_user, c.oid, 'INSERT')
                      OR has_any_column_privilege(current_user, c.oid, 'UPDATE')
                      OR has_any_column_privilege(current_user, c.oid, 'REFERENCES'))
                 ORDER BY n.nspname, c.relname
                 """)) {
+            statement.setBoolean(1, supportsMaintain);
             try (ResultSet result = statement.executeQuery()) {
                 Set<String> allowed = EXPECTED.keySet();
                 while (result.next()) {

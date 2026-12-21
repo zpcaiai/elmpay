@@ -13,6 +13,8 @@ import javax.sql.DataSource;
 
 /** Fail-closed production financial runtime with exactly one KMS/HSM signer provider. */
 public final class FinancialRuntimeFactory {
+    static final String VAULT_PREFIX = "ELMPAY_VAULT_EXPORT_";
+
     private FinancialRuntimeFactory() {}
 
     public static Optional<FinancialOperationsService> create(Map<String, String> environment) {
@@ -21,6 +23,9 @@ public final class FinancialRuntimeFactory {
         }
         List<ExportManifestSigner> signers = new ArrayList<>();
         ServiceLoader.load(ExportManifestSigner.class).forEach(signers::add);
+        if (environment.containsKey(VAULT_PREFIX + "KEY")) {
+            signers.add(vaultSigner(environment));
+        }
         if (signers.size() != 1 || !signers.getFirst().ready()) {
             throw new IllegalStateException(
                     "production financial runtime requires exactly one ready KMS/HSM signer");
@@ -30,6 +35,28 @@ public final class FinancialRuntimeFactory {
         return Optional.of(new JdbcFinancialOperationsService(dataSource, Clock.systemUTC(),
                 signers.getFirst(), positive(environment, "ELMPAY_STATEMENT_MAX_BYTES", 10_000_000),
                 positive(environment, "ELMPAY_STATEMENT_MAX_ROWS", 100_000)));
+    }
+
+    static ExportManifestSigner vaultSigner(Map<String, String> environment) {
+        var transit = new VaultTransitSigning(environment, VAULT_PREFIX,
+                VaultTransitSigning.Algorithm.EXPORT);
+        return new ExportManifestSigner() {
+            @Override
+            public Signature sign(byte[] canonicalManifest) {
+                VaultTransitSigning.Signature signature = transit.sign(canonicalManifest);
+                return new Signature(signature.keyVersion(), signature.value());
+            }
+
+            @Override
+            public boolean verify(String keyVersion, byte[] canonicalManifest, String signature) {
+                return transit.verify(keyVersion, canonicalManifest, signature);
+            }
+
+            @Override
+            public boolean ready() {
+                return transit.ready();
+            }
+        };
     }
 
     private static int positive(Map<String, String> environment, String name, int fallback) {

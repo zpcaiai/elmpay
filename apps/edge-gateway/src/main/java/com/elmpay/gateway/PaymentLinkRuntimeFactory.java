@@ -29,6 +29,9 @@ public final class PaymentLinkRuntimeFactory {
         }
         List<PaymentLinkSigner> signers = new ArrayList<>();
         ServiceLoader.load(PaymentLinkSigner.class).forEach(signers::add);
+        if (environment.containsKey(VaultPaymentLinkSigner.PREFIX + "KEY")) {
+            signers.add(new VaultPaymentLinkSigner(environment));
+        }
         if (signers.size() != 1 || !signers.getFirst().ready()) {
             throw new IllegalStateException(
                     "production payment links require exactly one ready KMS/HSM MAC signer");

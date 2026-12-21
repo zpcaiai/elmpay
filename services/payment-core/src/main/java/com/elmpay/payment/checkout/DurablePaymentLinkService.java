@@ -93,10 +93,10 @@ public final class DurablePaymentLinkService {
                 idempotencyDigest.substring(0, 32).getBytes(StandardCharsets.US_ASCII));
         String payload = "v1." + record.signingKeyVersion() + "." + record.tenantId() + "."
                 + record.id() + "." + record.expiresAt().toEpochMilli() + "." + nonce;
-        PaymentLinkSigner.Signature signature = signer.sign(
+        PaymentLinkSigner.Signature signature = signer.signWithVersion(record.signingKeyVersion(),
                 payload.getBytes(StandardCharsets.UTF_8));
         if (!record.signingKeyVersion().equals(signature.keyVersion())) {
-            throw new IllegalStateException("payment-link active signing key changed mid-operation");
+            throw new IllegalStateException("payment-link signer returned a different key version");
         }
         return payload + "." + signature.value();
     }

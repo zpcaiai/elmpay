@@ -29,6 +29,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -48,7 +49,7 @@ import org.junit.jupiter.api.Test;
  * An explicit task-owned database is mandatory; missing setup fails instead of skipping.
  */
 final class SubscriptionCancellationPostgresIT {
-    private static final Instant START = Instant.now().minus(Duration.ofDays(3));
+    private static final Instant START = Instant.now().truncatedTo(ChronoUnit.MICROS).minus(Duration.ofDays(3));
     private static final Instant END = START.plusSeconds(60);
     private static final String ROLE = "p1_cancel_" + UUID.randomUUID().toString().replace("-", "");
     private static final String SCHEMA = "p1_cancel_" + UUID.randomUUID().toString().replace("-", "");
@@ -147,6 +148,33 @@ final class SubscriptionCancellationPostgresIT {
         assertEquals(CommerceService.SubscriptionState.CANCELED,
                 service(END).getSubscription(value.context(), value.id()).state());
         proof(value);
+    }
+
+    @Test
+    void immediateCancellationUsesTheStoredPeriodStartPrecision() throws Exception {
+        Instant requestedAt = START.plusNanos(750);
+        Fixture value = fixture(requestedAt);
+        var adjustment = service(requestedAt).scheduleCancellation(value.context(), value.id(),
+                requestedAt, "customer_request", "precision-immediate", "cancel-test");
+        var subscription = service(requestedAt).getSubscription(value.context(), value.id());
+        assertEquals(60, adjustment.remainingSeconds());
+        assertEquals(100, adjustment.oldUnusedCreditMinor());
+        assertEquals(START.plus(1, ChronoUnit.MICROS), subscription.cancelAt());
+        assertEquals(CommerceService.SubscriptionState.CANCELED, subscription.state());
+    }
+
+    @Test
+    void scheduledCancellationAtTheStoredDeadlineTakesPrecedenceOverRenewal() throws Exception {
+        Fixture value = fixture(START.plusNanos(750));
+        Instant requestedAt = END.plusNanos(750);
+        service(START).scheduleCancellation(value.context(), value.id(), requestedAt,
+                "period_end", "precision-period-end", "cancel-test");
+        var worker = service(requestedAt);
+        assertTrue(worker.enqueueDueRenewal(value.context().tenantId(), requestedAt, "cancel-test").isEmpty());
+        var subscription = worker.getSubscription(value.context(), value.id());
+        assertEquals(END.plus(1, ChronoUnit.MICROS), subscription.cancelAt());
+        assertEquals(CommerceService.SubscriptionState.CANCELED, subscription.state());
+        assertEquals(0, count(value, "subscription_billing_cycle", "subscription_id", value.id(), ""));
     }
 
     @Test
@@ -393,8 +421,12 @@ final class SubscriptionCancellationPostgresIT {
     }
 
     private static Fixture fixture() {
+        return fixture(START);
+    }
+
+    private static Fixture fixture(Instant start) {
         CommerceService.Context context = new CommerceService.Context(UUID.randomUUID(), UUID.randomUUID(), "test-operator");
-        JdbcCommerceService service = service(START);
+        JdbcCommerceService service = service(start);
         var plan = service.createPlan(context, new CommerceService.PlanCommand(
                 "synthetic", 100, "USD", 60, 0, true, 1), "plan", "cancel-test");
         var mandate = service.createMandate(context, new CommerceService.MandateCommand(

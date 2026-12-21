@@ -155,8 +155,9 @@ public final class PaymentHttpHandler implements HttpHandler {
             return true;
         }
         if ("/health/ready".equals(path)) {
-            response(exchange, runtime.ready() ? 200 : 503,
-                    Map.of("status", runtime.ready() ? "ready" : "not_ready", "mode", runtime.mode()),
+            boolean ready = runtime.ready();
+            response(exchange, ready ? 200 : 503,
+                    Map.of("status", ready ? "ready" : "not_ready", "mode", runtime.mode()),
                     safeRequestId(requestId));
             return true;
         }

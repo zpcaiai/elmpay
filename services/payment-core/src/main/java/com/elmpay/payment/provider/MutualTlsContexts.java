@@ -32,7 +32,7 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
 
 /** Builds a dedicated mTLS context from an exact client identity and trust bundle. */
-final class MutualTlsContexts {
+public final class MutualTlsContexts {
     private static final int MAX_PRIVATE_KEY_BYTES = 64 * 1024;
     private static final int MAX_CERTIFICATE_BUNDLE_BYTES = 1024 * 1024;
     private static final String CLIENT_AUTH_OID = "1.3.6.1.5.5.7.3.2";
@@ -45,7 +45,9 @@ final class MutualTlsContexts {
     private MutualTlsContexts() {
     }
 
-    static SSLContext fromEnvironment(Map<String, String> environment, String prefix, Clock clock) {
+    /** Builds a client context from deployment-owned, read-only PEM mounts. */
+    public static SSLContext fromEnvironment(Map<String, String> environment, String prefix,
+            Clock clock) {
         Objects.requireNonNull(environment, "environment");
         requirePrefix(prefix);
         String legacyBoolean = environment.get(prefix + "_MTLS");

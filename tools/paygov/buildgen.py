@@ -275,6 +275,7 @@ project(":apps:edge-gateway") {{
         add("runtimeOnly", governedLibraries.findLibrary("postgresql-jdbc").get())
         add("runtimeOnly", project(":services:webhook-ingress"))
         add("runtimeOnly", project(":services:webhook-delivery"))
+        add("testImplementation", project(":services:webhook-delivery"))
         add("runtimeOnly", project(":services:ledger-service"))
         add("runtimeOnly", project(":services:reconciliation-service"))
         add("runtimeOnly", project(":services:worker-scheduler"))

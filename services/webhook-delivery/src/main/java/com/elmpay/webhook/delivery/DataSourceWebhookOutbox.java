@@ -14,6 +14,27 @@ import javax.sql.DataSource;
 
 /** PostgreSQL outbox repository with leases, retry scheduling and a durable dead-letter table. */
 public final class DataSourceWebhookOutbox implements WebhookDeliveryService.Outbox {
+    private static final String DUE_DELIVERIES = """
+            FROM webhook_delivery_outbox o
+            JOIN webhook_endpoint e
+              ON e.tenant_id=o.tenant_id AND e.endpoint_id=o.endpoint_id AND e.project_id=o.project_id
+            WHERE o.tenant_id=? AND e.status='ACTIVE'
+              AND ((o.state IN ('PENDING','RETRY') AND o.next_attempt_at<=?)
+                OR (o.state='IN_FLIGHT' AND o.lease_until<=?))
+            """;
+    private static final String RETIREMENT_HISTORY_INSERT = """
+            RETURNING o.delivery_id, o.tenant_id, o.project_id, o.endpoint_id,
+                      o.event_id, o.event_type, o.payload, o.attempt_count,
+                      o.last_status_code, o.last_error_code, o.updated_at, o.recovery_round
+            )
+            INSERT INTO webhook_delivery_dead_letter
+                (delivery_id, tenant_id, project_id, endpoint_id, event_id, event_type,
+                 payload, attempt_count, final_status_code, final_error_code, failed_at, recovery_round)
+            SELECT delivery_id, tenant_id, project_id, endpoint_id, event_id, event_type,
+                   payload, attempt_count, last_status_code, last_error_code, updated_at, recovery_round
+              FROM retired
+            """;
+
     private final DataSource dataSource;
 
     public DataSourceWebhookOutbox(DataSource dataSource) {
@@ -155,25 +176,34 @@ public final class DataSourceWebhookOutbox implements WebhookDeliveryService.Out
         if (payload.length == 0 || payload.length > 1_048_576) {
             throw new IllegalArgumentException("payload has an invalid size");
         }
-        String sql = "INSERT INTO webhook_delivery_outbox "
-                + "(tenant_id, project_id, endpoint_id, event_id, event_type, payload, state, "
-                + "attempt_count, next_attempt_at, created_at, updated_at) "
-                + "VALUES (?, ?, ?, ?, ?, ?, 'PENDING', 0, ?, ?, ?) "
-                + "ON CONFLICT (tenant_id, endpoint_id, event_id) DO NOTHING";
+        String sql = """
+                INSERT INTO webhook_delivery_outbox
+                    (tenant_id, project_id, endpoint_id, event_id, event_type, payload, state,
+                     attempt_count, next_attempt_at, created_at, updated_at)
+                SELECT tenant_id, project_id, endpoint_id, ?, ?, ?, 'PENDING', 0, ?, ?, ?
+                  FROM webhook_endpoint
+                 WHERE tenant_id=? AND project_id=? AND endpoint_id=? AND status='ACTIVE'
+                ON CONFLICT (tenant_id, endpoint_id, event_id) DO NOTHING
+                """;
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             setTenant(connection, tenantId);
             try (PreparedStatement statement = connection.prepareStatement(sql)) {
-                statement.setString(1, tenantId);
-                statement.setString(2, projectId);
-                statement.setString(3, endpointId);
-                statement.setString(4, eventId);
-                statement.setString(5, eventType);
-                statement.setBytes(6, payload);
-                statement.setTimestamp(7, Timestamp.from(now));
-                statement.setTimestamp(8, Timestamp.from(now));
-                statement.setTimestamp(9, Timestamp.from(now));
+                Timestamp queuedAt = Timestamp.from(now);
+                statement.setString(1, eventId);
+                statement.setString(2, eventType);
+                statement.setBytes(3, payload);
+                statement.setTimestamp(4, queuedAt);
+                statement.setTimestamp(5, queuedAt);
+                statement.setTimestamp(6, queuedAt);
+                statement.setString(7, tenantId);
+                statement.setString(8, projectId);
+                statement.setString(9, endpointId);
                 int changed = statement.executeUpdate();
+                if (changed == 0) {
+                    // A separate statement can observe the committed winner of a concurrent insert.
+                    requireMatchingReplay(connection, tenantId, projectId, endpointId, eventId, eventType, payload);
+                }
                 connection.commit();
                 return changed == 1;
             } catch (SQLException | RuntimeException exception) {
@@ -185,6 +215,30 @@ public final class DataSourceWebhookOutbox implements WebhookDeliveryService.Out
         }
     }
 
+    private static void requireMatchingReplay(Connection connection, String tenantId, String projectId,
+            String endpointId, String eventId, String eventType, byte[] payload) throws SQLException {
+        String sql = """
+                SELECT 1
+                  FROM webhook_delivery_outbox o
+                  JOIN webhook_endpoint e ON e.tenant_id=o.tenant_id AND e.endpoint_id=o.endpoint_id
+                 WHERE e.tenant_id=? AND e.project_id=? AND e.endpoint_id=? AND e.status='ACTIVE'
+                   AND o.event_id=? AND (o.project_id<>e.project_id OR o.event_type<>? OR o.payload<>?)
+                """;
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, tenantId);
+            statement.setString(2, projectId);
+            statement.setString(3, endpointId);
+            statement.setString(4, eventId);
+            statement.setString(5, eventType);
+            statement.setBytes(6, payload);
+            try (ResultSet rows = statement.executeQuery()) {
+                if (rows.next()) {
+                    throw new IllegalStateException("webhook event replay differs from stored delivery");
+                }
+            }
+        }
+    }
+
     @Override
     public Optional<WebhookDeliveryService.Delivery> claim(String tenantId, Instant now, Instant leaseUntil) {
         validateId(tenantId, "tenantId");
@@ -193,21 +247,20 @@ public final class DataSourceWebhookOutbox implements WebhookDeliveryService.Out
         if (!leaseUntil.isAfter(now)) {
             throw new IllegalArgumentException("leaseUntil must be after now");
         }
-        String select = "SELECT o.delivery_id, o.project_id, o.endpoint_id, e.endpoint_uri, "
-                + "o.event_id, o.event_type, o.payload, o.attempt_count, e.max_attempts "
-                + "FROM webhook_delivery_outbox o JOIN webhook_endpoint e "
-                + "ON e.tenant_id=o.tenant_id AND e.endpoint_id=o.endpoint_id "
-                + "WHERE o.tenant_id=? AND e.status='ACTIVE' AND "
-                + "((o.state IN ('PENDING','RETRY') AND o.next_attempt_at<=?) "
-                + "OR (o.state='IN_FLIGHT' AND o.lease_until<=?)) "
-                + "ORDER BY o.next_attempt_at, o.delivery_id FOR UPDATE OF o SKIP LOCKED LIMIT 1";
+        String select = """
+                SELECT o.delivery_id, o.project_id, o.endpoint_id, e.endpoint_uri,
+                       o.event_id, o.event_type, o.payload, o.attempt_count, e.max_attempts,
+                       e.approved_host
+                """ + DUE_DELIVERIES + """
+                  AND o.attempt_count < e.max_attempts
+                ORDER BY o.next_attempt_at, o.delivery_id FOR UPDATE OF o SKIP LOCKED LIMIT 1
+                """;
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             setTenant(connection, tenantId);
             try (PreparedStatement statement = connection.prepareStatement(select)) {
-                statement.setString(1, tenantId);
-                statement.setTimestamp(2, Timestamp.from(now));
-                statement.setTimestamp(3, Timestamp.from(now));
+                retireOneExhaustedDelivery(connection, tenantId, now);
+                bindDueDeliveries(statement, tenantId, now);
                 try (ResultSet rows = statement.executeQuery()) {
                     if (!rows.next()) {
                         connection.commit();
@@ -216,13 +269,21 @@ public final class DataSourceWebhookOutbox implements WebhookDeliveryService.Out
                     long deliveryId = rows.getLong(1);
                     String projectId = rows.getString(2);
                     String endpointId = rows.getString(3);
-                    URI endpoint = URI.create(rows.getString(4));
+                    URI endpoint;
+                    try {
+                        endpoint = URI.create(rows.getString(4));
+                    } catch (IllegalArgumentException malformedUri) {
+                        retireMalformedEndpoint(connection, tenantId, deliveryId, now);
+                        connection.commit();
+                        return Optional.empty();
+                    }
                     String eventId = rows.getString(5);
                     String eventType = rows.getString(6);
                     byte[] payload = rows.getBytes(7);
                     try {
                         int attemptCount = rows.getInt(8);
                         int maxAttempts = rows.getInt(9);
+                        String approvedHost = rows.getString(10);
                         String leaseOwner = UUID.randomUUID().toString();
                         long fencingToken;
                         try (PreparedStatement lease = connection.prepareStatement(
@@ -245,7 +306,7 @@ public final class DataSourceWebhookOutbox implements WebhookDeliveryService.Out
                                 new WebhookDeliveryService.Delivery(
                                         deliveryId, tenantId, projectId, endpointId, endpoint,
                                         eventId, eventType, payload, attemptCount, maxAttempts,
-                                        leaseOwner, fencingToken);
+                                        leaseOwner, fencingToken, approvedHost);
                         connection.commit();
                         return Optional.of(delivery);
                     } finally {
@@ -263,6 +324,60 @@ public final class DataSourceWebhookOutbox implements WebhookDeliveryService.Out
         }
     }
 
+    private static void retireOneExhaustedDelivery(Connection connection, String tenantId, Instant now)
+            throws SQLException {
+        // Endpoint limits may change between attempts. Keep the prior attempt count and
+        // write its dead-letter history in the same statement that clears the lease.
+        String sql = """
+                WITH exhausted AS (
+                    SELECT o.tenant_id, o.delivery_id
+                """ + DUE_DELIVERIES + """
+                      AND o.attempt_count >= e.max_attempts
+                    ORDER BY o.next_attempt_at, o.delivery_id FOR UPDATE OF o SKIP LOCKED LIMIT 1
+                ), retired AS (
+                    UPDATE webhook_delivery_outbox o
+                       SET state='DEAD', last_status_code=COALESCE(o.last_status_code, 0),
+                           last_error_code='ATTEMPT_LIMIT_REACHED', updated_at=?,
+                           lease_owner=NULL, lease_until=NULL
+                      FROM exhausted x
+                     WHERE o.tenant_id=x.tenant_id AND o.delivery_id=x.delivery_id
+                """ + RETIREMENT_HISTORY_INSERT;
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            bindDueDeliveries(statement, tenantId, now);
+            statement.setTimestamp(4, Timestamp.from(now));
+            statement.executeUpdate();
+        }
+    }
+
+    private static void retireMalformedEndpoint(Connection connection, String tenantId,
+            long deliveryId, Instant now) throws SQLException {
+        // The claim query holds the outbox row lock until both writes commit.
+        String sql = """
+                WITH retired AS (
+                    UPDATE webhook_delivery_outbox o
+                       SET state='DEAD', attempt_count=o.attempt_count+1,
+                           last_status_code=0, last_error_code='ENDPOINT_URI_INVALID',
+                           updated_at=?, lease_owner=NULL, lease_until=NULL
+                     WHERE o.tenant_id=? AND o.delivery_id=?
+                """ + RETIREMENT_HISTORY_INSERT;
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setTimestamp(1, Timestamp.from(now));
+            statement.setString(2, tenantId);
+            statement.setLong(3, deliveryId);
+            if (statement.executeUpdate() != 1) {
+                throw new SQLException("unable to retire webhook delivery with malformed endpoint");
+            }
+        }
+    }
+
+    private static void bindDueDeliveries(PreparedStatement statement, String tenantId, Instant now)
+            throws SQLException {
+        Timestamp dueAt = Timestamp.from(now);
+        statement.setString(1, tenantId);
+        statement.setTimestamp(2, dueAt);
+        statement.setTimestamp(3, dueAt);
+    }
+
     @Override
     public void markDelivered(WebhookDeliveryService.Delivery delivery, int statusCode,
             Instant deliveredAt) {
@@ -273,6 +388,18 @@ public final class DataSourceWebhookOutbox implements WebhookDeliveryService.Out
     public void reschedule(WebhookDeliveryService.Delivery delivery, int statusCode,
             String errorCode,
             Instant nextAttemptAt) {
+        rescheduleWithTimestamp(delivery, statusCode, errorCode, null, nextAttemptAt);
+    }
+
+    @Override
+    public void reschedule(WebhookDeliveryService.Delivery delivery, int statusCode,
+            String errorCode, Instant completedAt, Instant nextAttemptAt) {
+        rescheduleWithTimestamp(delivery, statusCode, errorCode,
+                Timestamp.from(Objects.requireNonNull(completedAt, "completedAt")), nextAttemptAt);
+    }
+
+    private void rescheduleWithTimestamp(WebhookDeliveryService.Delivery delivery, int statusCode,
+            String errorCode, Timestamp completedAt, Instant nextAttemptAt) {
         requireLease(delivery);
         String tenantId = delivery.tenantId();
         validateId(tenantId, "tenantId");
@@ -280,16 +407,17 @@ public final class DataSourceWebhookOutbox implements WebhookDeliveryService.Out
         Objects.requireNonNull(nextAttemptAt, "nextAttemptAt");
         String sql = "UPDATE webhook_delivery_outbox SET state='RETRY', attempt_count=attempt_count+1, "
                 + "last_status_code=?, last_error_code=?, next_attempt_at=?, lease_until=NULL, "
-                + "lease_owner=NULL, updated_at=now() WHERE tenant_id=? AND delivery_id=? "
+                + "lease_owner=NULL, updated_at=COALESCE(?, now()) WHERE tenant_id=? AND delivery_id=? "
                 + "AND state='IN_FLIGHT' AND lease_owner=? AND fencing_token=?";
         executeUpdate(tenantId, sql, statement -> {
             statement.setInt(1, statusCode);
             statement.setString(2, errorCode);
             statement.setTimestamp(3, Timestamp.from(nextAttemptAt));
-            statement.setString(4, tenantId);
-            statement.setLong(5, delivery.deliveryId());
-            statement.setString(6, delivery.leaseOwner());
-            statement.setLong(7, delivery.fencingToken());
+            statement.setTimestamp(4, completedAt);
+            statement.setString(5, tenantId);
+            statement.setLong(6, delivery.deliveryId());
+            statement.setString(7, delivery.leaseOwner());
+            statement.setLong(8, delivery.fencingToken());
         });
     }
 

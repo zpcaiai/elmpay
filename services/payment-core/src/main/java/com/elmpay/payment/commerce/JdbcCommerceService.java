@@ -17,6 +17,7 @@ import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Map;
@@ -367,14 +368,15 @@ public final class JdbcCommerceService implements CommerceService {
             if (newPlan != null && !oldPlan.currency().equals(newPlan.currency())) {
                 throw invalid("cross-currency plan changes are not supported");
             }
-            Instant now = clock.instant();
-            boolean immediateCancellation = cancelAt != null && !cancelAt.isAfter(now);
-            if (cancelAt != null && cancelAt.isBefore(current.periodStart())) {
+            Instant now = databaseInstant(clock.instant());
+            Instant requestedAt = cancelAt == null ? null : databaseInstant(cancelAt);
+            boolean immediateCancellation = requestedAt != null && !requestedAt.isAfter(now);
+            if (requestedAt != null && requestedAt.isBefore(current.periodStart())) {
                 throw invalid("cancellation cannot predate the current period");
             }
             // A client timestamp normally arrives before processing time. Treat it as
             // immediate, but never grant retrospective credit from caller-chosen time.
-            Instant effectiveAt = cancelAt == null || immediateCancellation ? now : cancelAt;
+            Instant effectiveAt = requestedAt == null || immediateCancellation ? now : requestedAt;
             if (immediateCancellation && effectiveAt.isAfter(current.periodEnd())) {
                 effectiveAt = current.periodEnd();
             }
@@ -1083,7 +1085,8 @@ public final class JdbcCommerceService implements CommerceService {
 
     private static boolean cancellationDue(Subscription subscription, Instant now) {
         return subscription.state() == SubscriptionState.CANCELED
-                || (subscription.cancelAt() != null && !subscription.cancelAt().isAfter(now));
+                || (subscription.cancelAt() != null
+                        && !subscription.cancelAt().isAfter(databaseInstant(now)));
     }
 
     private void applyDueCancellation(Connection connection, Context context,
@@ -1593,6 +1596,11 @@ public final class JdbcCommerceService implements CommerceService {
 
     private static Timestamp timestamp(Instant value) {
         return Timestamp.from(value);
+    }
+
+    /** Match the microsecond rounding used when pgJDBC binds a timestamp. */
+    private static Instant databaseInstant(Instant value) {
+        return value.plusNanos(500).truncatedTo(ChronoUnit.MICROS);
     }
 
     private static void requireUpdated(int updated, String message) {
